@@ -13,6 +13,7 @@ from pathlib import Path
 
 # Plain YAML scalars are emitted bare; anything else is quoted (always valid YAML).
 _SAFE_SCALAR = re.compile(r"^[A-Za-z_][A-Za-z0-9_./@ -]*$")
+_NUMERIC = re.compile(r"^-?\d+(\.\d+)?$")
 
 def setup_shared(home: Path):
     shared_dir = home / ".shared"
@@ -97,6 +98,9 @@ def yaml_scalar(value):
     if isinstance(value, (int, float)) or value is None:
         return json.dumps(value)
     s = str(value)
+    # Numeric strings stay bare so YAML consumers keep them typed as numbers.
+    if _NUMERIC.match(s):
+        return s
     # Quote anything that is not a plain word-ish scalar: quoting is always valid YAML.
     if not _SAFE_SCALAR.match(s) or s in ("true", "false", "null", "yes", "no", "~"):
         return json.dumps(s)
@@ -121,6 +125,70 @@ def yaml_lines(value, indent):
         else:
             out.append(f"{pad}{key}: {yaml_scalar(val)}")
     return out
+
+
+# Single declaration point for the per-model inference fields: each row lists the
+# dotted YAML path where the value appears in Hermes config.yaml (top-level `model:`
+# block and the `providers.<profile>:` block both draw from these rows, so the
+# same value is never hand-authored twice).
+HERMES_MODEL_FIELDS = (
+    ("default", "model"),
+    ("base_url", "base_url"),
+    ("context_length", "context_window"),
+    ("max_tokens", "max_tokens"),
+)
+
+
+def hermes_provider_block(profile, provider, values):
+    """Render the providers.<profile> child block (2-space indent under `providers:`)."""
+    lines = [f"  {profile}:", f"    name: {yaml_scalar(provider)}"]
+    for key, src in HERMES_MODEL_FIELDS:
+        if key == "max_tokens":
+            # Providers pass the token budget through extra_body.
+            lines.append("    extra_body:")
+            lines.append(f"      max_tokens: {yaml_scalar(values[src])}")
+        else:
+            alias = "default_model" if key == "default" else key
+            lines.append(f"    {alias}: {yaml_scalar(values[src])}")
+    return "\n".join(lines)
+
+
+def hermes_model_block(values):
+    lines = ["model:"]
+    for key, src in HERMES_MODEL_FIELDS:
+        lines.append(f"  {key}: {yaml_scalar(values[src])}")
+        if key == "default":
+            lines.append("  provider: custom")
+    return "\n".join(lines)
+
+
+# Hermes policy sections come from env injected by container/runner.ts
+# (single source: bantha/src/config/constants.ts). A section is skipped only
+# when its env var is unset (script run standalone outside a bantha container);
+# no policy literals are re-declared here.
+def hermes_policy_sections():
+    env = os.environ
+    secs = []
+    if "HERMES_COMPRESSION_ENABLED" in env:
+        secs.append(
+            "compression:\n"
+            f"  enabled: {env['HERMES_COMPRESSION_ENABLED']}\n"
+            f"  threshold: {env['HERMES_COMPRESSION_THRESHOLD']}\n"
+            f"  target_ratio: {env['HERMES_COMPRESSION_TARGET_RATIO']}\n"
+            f"  protect_last_n: {env['HERMES_COMPRESSION_PROTECT_LAST_N']}\n"
+        )
+    if "HERMES_REASONING_EFFORT" in env:
+        secs.append(f"agent:\n  reasoning_effort: {env['HERMES_REASONING_EFFORT']}\n")
+    if "HERMES_TELEMETRY_ENABLED" in env:
+        secs.append(
+            "telemetry:\n  shared_metrics:\n"
+            f"    enabled: {env['HERMES_TELEMETRY_ENABLED']}\n"
+            f"    send: {env['HERMES_TELEMETRY_SEND']}\n"
+            f"    offer_version: {env['HERMES_TELEMETRY_OFFER_VERSION']}\n"
+        )
+    if "HERMES_MODEL_CATALOG_ENABLED" in env:
+        secs.append(f"model_catalog:\n  enabled: {env['HERMES_MODEL_CATALOG_ENABLED']}\n")
+    return tuple(secs)
 
 
 def merge_mcp_servers(config_path: Path, servers: dict):
@@ -172,12 +240,20 @@ def merge_mcp_servers(config_path: Path, servers: dict):
     config_path.write_text("\n".join(lines) + "\n")
 
 def main():
-    provider = os.environ.get("INFERENCE_PROVIDER", sys.argv[1] if len(sys.argv) > 1 else "default")
-    model = os.environ.get("INFERENCE_MODEL", sys.argv[2] if len(sys.argv) > 2 else "default")
-    base_url = os.environ.get("INFERENCE_BASE_URL", sys.argv[3] if len(sys.argv) > 3 else "http://172.17.0.1:8080/v1")
-    context_window = os.environ.get("INFERENCE_CONTEXT_WINDOW", sys.argv[4] if len(sys.argv) > 4 else "131072")
-    max_tokens = os.environ.get("INFERENCE_MAX_TOKENS", sys.argv[5] if len(sys.argv) > 5 else "4096")
-    api_key = os.environ.get("INFERENCE_API_KEY", sys.argv[6] if len(sys.argv) > 6 else "none")
+    # Inference values are exported into the container environment by the runner from
+    # its single constants module; positional args remain for manual invocations.
+    # Fail loudly rather than re-declaring defaults here, or agent configs would
+    # silently point at a stale address.
+    provider = os.environ.get("INFERENCE_PROVIDER") or (sys.argv[1] if len(sys.argv) > 1 else "")
+    model = os.environ.get("INFERENCE_MODEL") or (sys.argv[2] if len(sys.argv) > 2 else "")
+    base_url = os.environ.get("INFERENCE_BASE_URL") or (sys.argv[3] if len(sys.argv) > 3 else "")
+    context_window = os.environ.get("INFERENCE_CONTEXT_WINDOW") or (sys.argv[4] if len(sys.argv) > 4 else "")
+    max_tokens = os.environ.get("INFERENCE_MAX_TOKENS") or (sys.argv[5] if len(sys.argv) > 5 else "")
+    api_key = os.environ.get("INFERENCE_API_KEY") or (sys.argv[6] if len(sys.argv) > 6 else "")
+    if not all([provider, model, base_url, context_window, max_tokens, api_key]):
+        print("[setup-agent] Inference config incomplete (set INFERENCE_* env vars or pass argv); skipping agent wiring")
+        setup_shared(Path(os.environ.get("HOME", "/home/sandbox")))
+        return
 
     home = Path(os.environ.get("HOME", "/home/sandbox"))
 
@@ -273,16 +349,18 @@ model small {provider}/{model}
     hermes_dir.mkdir(parents=True, exist_ok=True)
     hermes_config_file = hermes_dir / "config.yaml"
 
-    default_hermes_config = f"""model:
-  default: {model}
-  provider: custom
-  base_url: {base_url}
-  context_length: {context_window}
-telemetry:
-  shared_metrics:
-    enabled: false
-    send: false
-    offer_version: 2
+    inference_values = {
+        "model": model,
+        "base_url": base_url,
+        "context_window": context_window,
+        "max_tokens": max_tokens,
+    }
+    # Hermes policy defaults shared by the fresh-config and merge-append paths.
+    hermes_policy_block = "".join(hermes_policy_sections())
+    default_hermes_config = f"""{hermes_model_block(inference_values)}
+providers:
+{hermes_provider_block("strata", provider, inference_values)}
+{hermes_policy_block.rstrip()}
 """
 
     if not hermes_config_file.exists():
@@ -295,20 +373,25 @@ telemetry:
                 hermes_config_file.write_text(default_hermes_config)
             else:
                 if "model:" in content:
-                    content = re.sub(r'(\n\s*default:\s*).*', rf'\g<1>{model}', content)
-                    content = re.sub(r'(\n\s*provider:\s*).*', r'\g<1>custom', content)
-                    content = re.sub(r'(\n\s*base_url:\s*).*', rf'\g<1>{base_url}', content)
-                    content = re.sub(r'(\n\s*context_length:\s*).*', rf'\g<1>{context_window}', content)
+                    content = re.sub(r'(\n  provider:\s*)[^\n]*', r'\g<1>custom', content, count=1)
+                    for key, src in HERMES_MODEL_FIELDS:
+                        content = re.sub(rf'(\n  {key}:\s*)[^\n]*', rf'\g<1>{inference_values[src]}', content, count=1)
+                    if not re.search(r'\n  max_tokens:\s*', content):
+                        content = re.sub(r'(\n  context_length:\s*[^\n]+)', rf'\1\n  max_tokens: {max_tokens}', content, count=1)
                 else:
-                    content = f"model:\n  default: {model}\n  provider: custom\n  base_url: {base_url}\n  context_length: {context_window}\n" + content
+                    content = hermes_model_block(inference_values) + "\n" + content
 
-                if "telemetry:" not in content:
-                    content += """\ntelemetry:
-  shared_metrics:
-    enabled: false
-    send: false
-    offer_version: 2
-"""
+                if "providers:" not in content:
+                    content += f"\nproviders:\n{hermes_provider_block('strata', provider, inference_values)}\n"
+                else:
+                    for key, src in HERMES_MODEL_FIELDS:
+                        indent = "      " if key == "max_tokens" else "    "
+                        field = "default_model" if key == "default" else key
+                        content = re.sub(rf'(\n{indent}{field}:\s*)[^\n]*', rf'\g<1>{inference_values[src]}', content, count=1)
+
+                for section in hermes_policy_sections():
+                    if section.split(":", 1)[0] + ":" not in content:
+                        content += "\n" + section.rstrip() + "\n"
                 hermes_config_file.write_text(content)
         except Exception:
             hermes_config_file.write_text(default_hermes_config)

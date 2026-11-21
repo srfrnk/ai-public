@@ -10,6 +10,7 @@ export interface CompiledNetworkPlan {
     allowedDomains: string[];
     deniedDomains: string[];
     blockPlainUdpDns: boolean;
+    gatePort: number;
   };
   sntp: {
     enabled: boolean;
@@ -79,11 +80,12 @@ export class NetworkRulesCompiler {
       defaultPolicy: net.default_policy || 'DROP',
       services: net.services || [],
       dns: {
-        enabled: net.dns?.enabled ?? true,
-        upstreamServers: net.dns?.upstream_servers || ['1.1.1.1', '8.8.8.8'],
+        enabled: net.dns.enabled,
+        upstreamServers: net.dns.upstream_servers,
         allowedDomains,
         deniedDomains,
-        blockPlainUdpDns: net.dns?.block_plain_udp_dns ?? true
+        blockPlainUdpDns: net.dns.block_plain_udp_dns,
+        gatePort: net.dns.gate_port!
       },
       sntp: {
         enabled: net.sntp?.enabled ?? false,

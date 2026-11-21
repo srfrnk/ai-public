@@ -13,7 +13,7 @@ import socket
 import threading
 import urllib.request
 import urllib.error
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit, urlunsplit, unquote
 
 def normalize_path(path):
@@ -103,7 +103,8 @@ def redact_json_response(data, redact_keys, replacement):
     return data
 
 def make_handler(service_cfg):
-    upstream_url = service_cfg.get("upstream", "http://172.17.0.1:8080").rstrip("/")
+    upstream_url = service_cfg["upstream"].rstrip("/")
+    alt_base = (service_cfg.get("alt_upstream") or "").rstrip("/")
     allowed_endpoints = service_cfg.get("allowed_endpoints")
     blocked_endpoints = service_cfg.get("blocked_endpoints", [])
     block_action = service_cfg.get("block_action", "drop").lower()
@@ -189,12 +190,45 @@ def make_handler(service_cfg):
             headers.pop("Host", None)
             headers["Host"] = urlsplit(upstream_url).netloc
 
-            req = urllib.request.Request(target_url, data=body if body else None, headers=headers, method=method)
+            def open_upstream(url):
+                req = urllib.request.Request(url, data=body if body else None, headers=headers, method=method)
+                try:
+                    return urllib.request.urlopen(req, timeout=300)
+                except urllib.error.URLError as err:
+                    # If the configured upstream base has an alternate base
+                    # (alt_upstream, emitted by the service gateway from its
+                    # constants), retry the same path there on connection errors.
+                    if alt_base and url.startswith(upstream_url):
+                        alt_url = alt_base + url[len(upstream_url):]
+                        alt_headers = dict(headers)
+                        alt_headers["Host"] = urlsplit(alt_url).netloc
+                        alt_req = urllib.request.Request(alt_url, data=body if body else None, headers=alt_headers, method=method)
+                        return urllib.request.urlopen(alt_req, timeout=300)
+                    raise
 
             try:
-                with urllib.request.urlopen(req, timeout=300) as upstream_resp:
+                with open_upstream(target_url) as upstream_resp:
                     status_code = upstream_resp.status
                     resp_headers = upstream_resp.headers
+                    content_type = (resp_headers.get("Content-Type") or "").lower()
+                    is_sse = "text/event-stream" in content_type
+
+                    if is_sse and not response_rules:
+                        # Stream SSE chunks directly so TTFT and streaming deltas arrive immediately
+                        self.send_response(status_code)
+                        for k, v in resp_headers.items():
+                            if k.lower() not in ("content-length", "transfer-encoding", "connection"):
+                                self.send_header(k, v)
+                        self.send_header("Cache-Control", "no-cache")
+                        self.end_headers()
+                        while True:
+                            chunk = upstream_resp.read1(4096) if hasattr(upstream_resp, "read1") else upstream_resp.readline()
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        return
+
                     resp_body = upstream_resp.read()
 
                     # 3. Apply Response Redaction Rules
@@ -258,9 +292,9 @@ def make_handler(service_cfg):
     return ServiceHandler
 
 def start_service(service_cfg):
-    port = int(service_cfg.get("listen_port", 8080))
+    port = int(service_cfg["listen_port"])
     handler = make_handler(service_cfg)
-    server = HTTPServer(("0.0.0.0", port), handler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), handler)
     print(f"[Bantha Gateway] Listening on 0.0.0.0:{port} -> {service_cfg.get('upstream')} (Service: {service_cfg.get('name', 'unnamed')})")
     server.serve_forever()
 

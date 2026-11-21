@@ -31,12 +31,18 @@ function askApproval(skipPrompt: boolean): Promise<boolean> {
 function checkInferenceHealth(config: any): Promise<{ running: boolean; model?: string; error?: string; endpoint?: string }> {
   return new Promise((resolve) => {
     const infConfig = config.container?.inference || {};
-    const baseUrl = infConfig.base_url || 'http://127.0.0.1:8080/v1';
+    const baseUrl = infConfig.base_url;
+    if (!baseUrl) {
+      resolve({ running: false, error: 'base_url not configured in container.yaml' });
+      return;
+    }
+    const bridgeIp = config.network?.bridge_ip;
     let healthUrl: string;
     try {
       const parsed = new URL(baseUrl);
-      // Only health-check local loopback endpoints (remote cloud endpoints like api.anthropic.com don't have /health)
-      if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost' && parsed.hostname !== '172.17.0.1') {
+      // Only health-check local loopback/bridge endpoints (remote cloud endpoints like api.anthropic.com don't have /health)
+      const isLocal = parsed.hostname === 'localhost' || parsed.hostname.startsWith('127.') || (bridgeIp && parsed.hostname === bridgeIp);
+      if (!isLocal) {
         resolve({ running: true, endpoint: baseUrl });
         return;
       }
@@ -149,7 +155,7 @@ async function main() {
   // Check inference health before starting agent
   const infInfo = await checkInferenceHealth(config);
   if (!infInfo.running) {
-    console.warn(`[WARN] Configured local inference service is NOT reachable at ${infInfo.endpoint || '127.0.0.1:8080'}.`);
+    console.warn(`[WARN] Configured local inference service is NOT reachable at ${infInfo.endpoint || config.container.inference?.base_url}.`);
   }
 
   // Run the agent inside the sandbox
@@ -302,10 +308,10 @@ function printExposureSummary(workdir: string, config: any) {
 
   // Configured Inference Exposure (Presented to Agent vs Protected)
   const inf = config.container.inference || {};
-  const infProvider = inf.provider_name || 'default';
-  const infModel = inf.model_name || 'default';
-  const infEndpoint = inf.base_url || 'http://172.17.0.1:8080/v1 (local default)';
-  const infCtx = inf.context_window || 131072;
+  const infProvider = inf.provider_name;
+  const infModel = inf.model_name;
+  const infEndpoint = inf.base_url;
+  const infCtx = inf.context_window;
   console.log(`  ├─ Inference Service Exposure (Anonymized to Agent):`);
   console.log(`  │   ├─ Exposed Provider: ${infProvider}`);
   console.log(`  │   ├─ Exposed Model:    ${infModel}`);
@@ -391,9 +397,9 @@ function printStatus(config: any, infInfo?: { running: boolean; model?: string; 
 
   if (infInfo) {
     if (infInfo.running) {
-      console.log(`Inference Service:   RUNNING (Model: ${infInfo.model || 'loaded'}) at ${infInfo.endpoint || '127.0.0.1:8080'}`);
+      console.log(`Inference Service:   RUNNING (Model: ${infInfo.model || 'loaded'}) at ${infInfo.endpoint || config.container.inference?.base_url}`);
     } else {
-      console.log(`Inference Service:   NOT REACHABLE (${infInfo.error || 'stopped'}) at ${infInfo.endpoint || '127.0.0.1:8080'}`);
+      console.log(`Inference Service:   NOT REACHABLE (${infInfo.error || 'stopped'}) at ${infInfo.endpoint || config.container.inference?.base_url}`);
     }
   }
   console.log(`\nProtected Directories (Never mounted):`);

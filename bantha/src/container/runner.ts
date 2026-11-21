@@ -32,7 +32,7 @@ export class ContainerRunner {
         return out;
       }
     } catch {}
-    return '172.17.0.1';
+    return this.config.network.bridge_ip!;
   }
 
   public async run(agent: string, agentArgs: string[], currentHostWorkdir: string): Promise<number> {
@@ -99,15 +99,6 @@ export class ContainerRunner {
             }
           }
         }
-      } else {
-        // Fallback: Ensure Gateway IP on default port 8080 is in egress rules
-        if (!netPlan.egressRules.some(r => r.ips && r.ips.includes(gatewayIp) && r.ports && r.ports.includes(8080))) {
-          netPlan.egressRules.push({
-            proto: 'tcp',
-            ips: [gatewayIp],
-            ports: [8080]
-          });
-        }
       }
 
       const netPlanJson = JSON.stringify(netPlan);
@@ -160,24 +151,29 @@ export class ContainerRunner {
       // Workdir
       dockerArgs.push('-w', containerWorkdir);
 
-      // Pass generic, agnostic inference configuration (customizable by user in container.yaml)
-      const infConfig = this.config.container.inference || {};
-      const infProvider = infConfig.provider_name || 'default';
-      const infModel = infConfig.model_name || 'default';
+      // Pass generic, agnostic inference configuration (read from container.yaml)
+      const infConfig = this.config.container.inference!;
+      const infProvider = infConfig.provider_name!;
+      const infModel = infConfig.model_name!;
 
-      // If gateway proxied the inference service port, point the agent to the gateway proxy port
-      let defaultInfPort = 8080;
+      // If gateway proxied the inference service port, rewrite the endpoint port to the gateway proxy port
+      let infBaseUrl = infConfig.base_url!;
       if (serviceGateway) {
-        const infGw = serviceGateway.services.find(s => s.originalPort === 8080 || s.name === 'inference' || s.name === 'strata');
-        if (infGw) {
-          defaultInfPort = infGw.proxyPort;
-        }
+        try {
+          const parsedUrl = new URL(infBaseUrl);
+          const origPort = Number(parsedUrl.port);
+          const infGw = serviceGateway.services.find(s => s.originalPort === origPort || s.name === 'inference' || s.name === 'strata');
+          if (infGw) {
+            parsedUrl.hostname = gatewayIp;
+            parsedUrl.port = String(infGw.proxyPort);
+            infBaseUrl = parsedUrl.toString().replace(/\/$/, '');
+          }
+        } catch {}
       }
 
-      const infBaseUrl = infConfig.base_url || `http://${gatewayIp}:${defaultInfPort}/v1`;
-      const infContext = String(infConfig.context_window || 131072);
-      const infMaxTokens = String(infConfig.max_tokens || 4096);
-      const infApiKey = infConfig.api_key || 'none';
+      const infContext = String(infConfig.context_window);
+      const infMaxTokens = String(infConfig.max_tokens);
+      const infApiKey = infConfig.api_key!;
 
       dockerArgs.push('-e', `INFERENCE_PROVIDER=${infProvider}`);
       dockerArgs.push('-e', `INFERENCE_MODEL=${infModel}`);
@@ -185,6 +181,32 @@ export class ContainerRunner {
       dockerArgs.push('-e', `INFERENCE_CONTEXT_WINDOW=${infContext}`);
       dockerArgs.push('-e', `INFERENCE_MAX_TOKENS=${infMaxTokens}`);
       dockerArgs.push('-e', `INFERENCE_API_KEY=${infApiKey}`);
+
+      // Hermes policy configuration (read from container.yaml under `hermes:`)
+      const hermesCfg = this.config.container.hermes;
+      if (hermesCfg) {
+        if (hermesCfg.compression) {
+          dockerArgs.push(
+            '-e', `HERMES_COMPRESSION_ENABLED=${hermesCfg.compression.enabled}`,
+            '-e', `HERMES_COMPRESSION_THRESHOLD=${hermesCfg.compression.threshold}`,
+            '-e', `HERMES_COMPRESSION_TARGET_RATIO=${hermesCfg.compression.target_ratio}`,
+            '-e', `HERMES_COMPRESSION_PROTECT_LAST_N=${hermesCfg.compression.protect_last_n}`
+          );
+        }
+        if (hermesCfg.reasoning_effort !== undefined) {
+          dockerArgs.push('-e', `HERMES_REASONING_EFFORT=${hermesCfg.reasoning_effort}`);
+        }
+        if (hermesCfg.telemetry) {
+          dockerArgs.push(
+            '-e', `HERMES_TELEMETRY_ENABLED=${hermesCfg.telemetry.enabled}`,
+            '-e', `HERMES_TELEMETRY_SEND=${hermesCfg.telemetry.send}`,
+            '-e', `HERMES_TELEMETRY_OFFER_VERSION=${hermesCfg.telemetry.offer_version}`
+          );
+        }
+        if (hermesCfg.model_catalog) {
+          dockerArgs.push('-e', `HERMES_MODEL_CATALOG_ENABLED=${hermesCfg.model_catalog.enabled}`);
+        }
+      }
 
       // Pass Network Plan via ENV
       dockerArgs.push('-e', `AGENT_NET_PLAN=${netPlanJson}`);

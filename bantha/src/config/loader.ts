@@ -10,16 +10,35 @@ export interface InferenceConfig {
   provider_name?: string;     // Generic provider alias presented to agent (default: "default")
   model_name?: string;        // Model name presented to agent (default: "default")
   upstream_model?: string;    // Actual upstream model name passed to backend (optional)
-  base_url?: string;          // Inference URL (default: http://172.17.0.1:8080/v1)
-  context_window?: number;    // Context length (default: 131072)
-  max_tokens?: number;        // Max output tokens (default: 4096)
+  base_url?: string;          // Inference URL (e.g. "http://172.17.0.1:8080/v1")
+  context_window?: number;    // Context length (default: 262144)
+  max_tokens?: number;        // Max output tokens (default: 8192)
   api_key?: string;           // Optional API key (default: "none")
+}
+
+export interface HermesPolicyConfig {
+  compression?: {
+    enabled: boolean;
+    threshold: number;
+    target_ratio: number;
+    protect_last_n: number;
+  };
+  reasoning_effort?: string;
+  telemetry?: {
+    enabled: boolean;
+    send: boolean;
+    offer_version: number;
+  };
+  model_catalog?: {
+    enabled: boolean;
+  };
 }
 
 export interface ContainerConfig {
   version: string;
   image: string;
   inference?: InferenceConfig;
+  hermes?: HermesPolicyConfig;
   runtime: {
     memory_limit: string;
     cpu_limit: number;
@@ -95,6 +114,7 @@ export interface ServiceDefinition {
   name: string;
   listen_port: number;
   upstream: string;
+  alt_upstream?: string;
   preset?: 'strata' | 'ollama' | 'generic-openai' | 'raw-proxy' | string;
   allowed_endpoints?: string[];
   blocked_endpoints?: string[];
@@ -107,9 +127,11 @@ export interface NetworkConfig {
   version: string;
   mode: 'hermetic' | 'none' | 'host';
   default_policy: 'DROP' | 'ACCEPT';
+  bridge_ip?: string;
   services?: ServiceDefinition[];
   dns: {
     enabled: boolean;
+    gate_port?: number;
     upstream_servers: string[];
     block_plain_udp_dns: boolean;
     rules: string[];
@@ -271,25 +293,7 @@ export class ConfigLoader {
   }
 
   public getDefaultSecretsConfig(): SecretsConfig {
-    return {
-      version: '1.0',
-      secrets: [
-        {
-          name: 'anthropic',
-          env: 'ANTHROPIC_API_KEY',
-          upstream: 'https://api.anthropic.com',
-          inject: { header: 'x-api-key' },
-          container_env: { ANTHROPIC_API_KEY: '{token}', ANTHROPIC_BASE_URL: '{proxy}' }
-        },
-        {
-          name: 'openai',
-          env: 'OPENAI_API_KEY',
-          upstream: 'https://api.openai.com',
-          inject: { header: 'Authorization', prefix: 'Bearer ' },
-          container_env: { OPENAI_API_KEY: '{token}', OPENAI_BASE_URL: '{proxy}/v1' }
-        }
-      ]
-    };
+    return parse(this.getYamlSecretsDefault()) as SecretsConfig;
   }
 
   private getYamlSecretsDefault(): string {
@@ -316,136 +320,19 @@ secrets:
   }
 
   public getDefaultContainerConfig(): ContainerConfig {
-    return {
-      version: '1.0',
-      image: 'bantha:latest',
-      inference: {
-        provider_name: 'default',
-        model_name: 'default',
-        context_window: 131072,
-        max_tokens: 4096
-      },
-      runtime: {
-        memory_limit: '16g',
-        cpu_limit: 8.0,
-        run_as_user: true,
-        workdir: 'auto',
-        cap_add: ['NET_ADMIN'],
-        security_opts: ['no-new-privileges:true']
-      }
-    };
+    return parse(this.getYamlContainerDefault()) as ContainerConfig;
   }
 
   public getDefaultFilesystemConfig(): FilesystemConfig {
-    return {
-      version: '1.0',
-      mounts: {
-        rules: [
-          '!regex:^.*\\.pem$',
-          '!regex:^.*\\.key$',
-          '!**/.git/config',
-          '!**/private-*'
-        ],
-        home: {
-          container_path: '/home/sandbox',
-          mode: 'rw'
-        },
-        shared: {
-          hub: {
-            enabled: true,
-            mode: 'rw',
-            subdirs: {
-              rules: 'rw',
-              mcp: 'rw',
-              skills: 'rw'
-            }
-          },
-          agent_state: {
-            enabled: true,
-            mode: 'rw'
-          }
-        }
-      }
-    };
+    return parse(this.getYamlFilesystemDefault()) as FilesystemConfig;
   }
 
   public getDefaultNetworkConfig(): NetworkConfig {
-    return {
-      version: '1.0',
-      mode: 'hermetic',
-      default_policy: 'DROP',
-      services: [
-        {
-          name: 'strata',
-          listen_port: 8080,
-          upstream: 'http://172.17.0.1:8080',
-          allowed_endpoints: [
-            '/v1/*',
-            '/health'
-          ],
-          blocked_endpoints: [
-            '/web/*',
-            '/metrics',
-            '/config',
-            '/mcp'
-          ],
-          block_action: 'drop'
-        }
-      ],
-      dns: {
-        enabled: true,
-        upstream_servers: ['1.1.1.1', '8.8.8.8'],
-        block_plain_udp_dns: true,
-        rules: [
-          'api.anthropic.com',
-          'api.openai.com',
-          '*.huggingface.co',
-          'registry.npmjs.org',
-          'pypi.org',
-          'files.pythonhosted.org',
-          '!*.internal.corp',
-          '!regex:^.*telemetry.*$'
-        ]
-      },
-      sntp: {
-        enabled: false,
-        rules: ['!*']
-      },
-      egress: {
-        rules: [
-          {
-            proto: 'tcp',
-            ips: ['127.0.0.1', '172.17.0.1'],
-            ports: [8080]
-          },
-          {
-            proto: 'tcp',
-            port: 443,
-            domains: ['api.anthropic.com', 'api.openai.com', '*.huggingface.co']
-          },
-          '!proto:tcp ports:[22, 23, 25, 3389]',
-          '!ips:[\'10.0.0.0/8\', \'192.168.0.0/16\']'
-        ]
-      },
-      ingress: {
-        rules: ['!*']
-      }
-    };
+    return parse(this.getYamlNetworkDefault()) as NetworkConfig;
   }
 
   public getDefaultEnvironmentConfig(): EnvironmentConfig {
-    return {
-      version: '1.0',
-      rules: [
-        'TERM',
-        'COLORTERM',
-        'LANG',
-        'LC_ALL',
-        '!AWS_*',
-        '!*_SECRET*',
-        '!ANTIGRAVITY_*'
-      ]
-    };
+    return parse(this.getYamlEnvironmentDefault()) as EnvironmentConfig;
   }
 
   private getYamlContainerDefault(): string {
@@ -460,9 +347,25 @@ inference:
   provider_name: "default"     # Provider alias presented to agent (e.g. "default", "local")
   model_name: "default"        # Model name presented to agent (e.g. "default", "claude-3-5-sonnet")
   # upstream_model: "qwen3.8-flash-next-coder-iq1_m" # Optional: real backend model if translating
-  # base_url: "http://172.17.0.1:8080/v1"            # Optional: custom inference base URL
-  context_window: 131072
-  max_tokens: 4096
+  base_url: "http://172.17.0.1:8080/v1"
+  context_window: 262144
+  max_tokens: 8192
+  api_key: "none"
+
+# Hermes agent policy configuration
+hermes:
+  compression:
+    enabled: true
+    threshold: 0.5
+    target_ratio: 0.2
+    protect_last_n: 20
+  reasoning_effort: "medium"
+  telemetry:
+    enabled: false
+    send: false
+    offer_version: 2
+  model_catalog:
+    enabled: false
 
 runtime:
   memory_limit: "16g"    # Default: 16 GB RAM
@@ -511,12 +414,14 @@ mounts:
 version: "1.0"
 mode: "hermetic"
 default_policy: "DROP"
+bridge_ip: "172.17.0.1"
 
 # Services proxy definition and endpoint access controls
 services:
   - name: "strata"
     listen_port: 8080
     upstream: "http://172.17.0.1:8080"
+    alt_upstream: "http://127.0.0.1:8080"
     allowed_endpoints:
       - "/v1/*"
       - "/health"
@@ -529,6 +434,7 @@ services:
 
 dns:
   enabled: true
+  gate_port: 5300
   upstream_servers:
     - "1.1.1.1"
     - "8.8.8.8"

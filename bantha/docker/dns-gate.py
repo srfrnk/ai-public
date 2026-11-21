@@ -62,10 +62,9 @@ def main():
     dns_cfg = config.get("dns", {})
     allowed_patterns = [compile_pattern(p) for p in dns_cfg.get("allowedDomains", [])]
     denied_patterns = [compile_pattern(p) for p in dns_cfg.get("deniedDomains", [])]
-    upstream_servers = dns_cfg.get("upstreamServers", ["1.1.1.1", "8.8.8.8"])
-
+    upstream_servers = dns_cfg["upstreamServers"]
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("127.0.0.1", 5300))
+    sock.bind(("127.0.0.1", dns_cfg["gatePort"]))
 
     while True:
         try:

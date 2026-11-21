@@ -32,7 +32,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-# 3. Install Agent: Pi (via npm globally)
+RUN python3 -m pip install --break-system-packages --no-cache-dir hermes-agent
 RUN npm install -g @earendil-works/pi-coding-agent
 
 # 4. Copy pre-built standalone binaries for goose and crush
@@ -41,11 +41,11 @@ COPY ./bin-cache/crush /usr/local/bin/crush
 
 # 5. Setup hermes agent environment with its own bundled python runtime
 RUN mkdir -p /opt/hermes/hermes-agent /opt/hermes/tools
-COPY ./hermes-portable/hermes-agent /opt/hermes/hermes-agent
-COPY ./hermes-portable/tools /opt/hermes/tools
 
-# Create clean /usr/local/bin/hermes wrapper pointing to hermes bundled runtime
-RUN echo '#!/bin/sh\nexport HERMES_HOME=/home/sandbox/.hermes\nexec /opt/hermes/tools/python-3.14.9+20261021-linux-x64/bin/python3 -I -c '\''import os, sys\nos.environ.pop("PYTHONHOME", None)\nos.environ.pop("PYTHONPATH", None)\nsys.path.insert(0, "/opt/hermes/hermes-agent")\nfrom hermes_cli.main import main\nsys.exit(main())'\'' "$@"' > /usr/local/bin/hermes && \
+
+
+# Create clean /usr/local/bin/hermes wrapper pointing to hermes runtime.
+RUN echo '#!/bin/sh\nexport HERMES_HOME="${HERMES_HOME:-/home/sandbox/.hermes}"\nexec python3 -I -c '\''import os, sys\nos.environ.pop("PYTHONHOME", None)\nos.environ.pop("PYTHONPATH", None)\nfrom hermes_cli.main import main\nsys.exit(main())'\'' "$@"' > /usr/local/bin/hermes && \
     chmod +x /usr/local/bin/hermes
 
 RUN chmod +x /usr/local/bin/* 2>/dev/null || true

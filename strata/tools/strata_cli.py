@@ -2,26 +2,147 @@
 """Unified CLI and switcher for Strata and connected coding agents (Crush, Goose, Pi, Hermes)."""
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
 import time
-import urllib.request
 import urllib.error
-import json
+import urllib.request
 from pathlib import Path
 
 STRATA_DIR = Path("/mnt/data/code/Strata")
-CONTAINER_NAME = "strata"
-IMAGE_NAME = "strata"
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8080
+
+# Defaults come from ONE place: config/strata.env (same directory layout as
+# this file). Override any key per run via the environment (STRATA_*). Do not
+# re-declare literal defaults in code — KeyError is loud on a missing key,
+# which is how a drifted config file should surface.
+def _load_env_defaults():
+    env_path = Path(__file__).resolve().parent.parent / "config" / "strata.env"
+    vals = {}
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if sep:
+            vals[key.strip()] = value.strip()
+    return vals
+
+_ENV_DEFAULTS = _load_env_defaults()
+
+def _default(key):
+    return _ENV_DEFAULTS[key]
+
+# Container/image identity, run-config volume basename, docker stop grace, and the
+# Container/image identity, run-config volume basename, docker stop grace, and
+# the CUDA arch fallback also live in config/strata.env (same single source
+# as the tuning knobs below); the Makefile delegates to the CLI.
+CONTAINER_NAME = os.environ.get("STRATA_CONTAINER_NAME", _default("STRATA_CONTAINER_NAME"))
+IMAGE_NAME = os.environ.get("STRATA_IMAGE_NAME", _default("STRATA_IMAGE_NAME"))
+STOP_GRACE_S = int(os.environ.get("STRATA_STOP_GRACE_S", _default("STRATA_STOP_GRACE_S")))
+CUDA_ARCH_FALLBACK = os.environ.get("STRATA_CUDA_ARCH_FALLBACK", _default("STRATA_CUDA_ARCH_FALLBACK"))
+RUN_CONFIG_BASENAME = _default("STRATA_RUN_CONFIG_BASENAME")
+
+DEFAULT_HOST = os.environ.get("STRATA_HOST", _default("STRATA_HOST"))
+DEFAULT_PORT = int(os.environ.get("STRATA_PORT", _default("STRATA_PORT")))
 DEFAULT_BASE_URL = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}/v1"
-VRAM_RESERVE_MIB = 2048
-CONFIG_IN_VOLUME = "/data/config/strata-coder-iq1_m.json"
-# Loading 23.42 GiB of experts at 2.61 GiB/s took 253 s (RTX 3090, IQ1_M), plus the GPU cache fill.
-START_TIMEOUT_S = int(os.environ.get("STRATA_START_TIMEOUT_S", "900"))
+VRAM_RESERVE_MIB = int(os.environ.get("STRATA_VRAM_RESERVE_MIB", _default("STRATA_VRAM_RESERVE_MIB")))
+RAM_KEEP_GIB = int(os.environ.get("STRATA_RAM_KEEP_GIB", _default("STRATA_RAM_KEEP_GIB")))
+# 3 concurrent sessions by default; 3 x 256K int8 KV slots total ~10 GB which fits
+# alongside the pinned experts in 64 GB host RAM at RAM_KEEP_GIB=10.
+PARALLEL_SLOTS = int(os.environ.get("STRATA_PARALLEL", _default("STRATA_PARALLEL")))
+# Context window handed to the engine as `-e CONTEXT=`; override with STRATA_CONTEXT.
+CONTEXT_SIZE = int(os.environ.get("STRATA_CONTEXT", _default("STRATA_CONTEXT")))
+SECURITY_OPT = os.environ.get("STRATA_SECURITY_OPT", _default("STRATA_SECURITY_OPT"))
+# Docker capability/policy flags for the data container (env file: STRATA_CAP_DROP /
+# STRATA_PIDS_LIMIT / STRATA_MEMLIMIT).
+CAP_DROP = os.environ.get("STRATA_CAP_DROP", _default("STRATA_CAP_DROP"))
+PIDS_LIMIT = int(os.environ.get("STRATA_PIDS_LIMIT", _default("STRATA_PIDS_LIMIT")))
+MEMLIMIT = os.environ.get("STRATA_MEMLIMIT", _default("STRATA_MEMLIMIT"))
+# Named volume hosting the run configs (mounted at /data in every helper call).
+DATA_VOLUME = os.environ.get("STRATA_DATA_VOLUME", _default("STRATA_DATA_VOLUME"))
+# Engine build identity passed to the container (env file: STRATA_FAMILY /
+# STRATA_MODEL_QUANT / STRATA_KV / STRATA_VISION).
+ENGINE_FAMILY = os.environ.get("STRATA_FAMILY", _default("STRATA_FAMILY"))
+ENGINE_QUANT = os.environ.get("STRATA_MODEL_QUANT", _default("STRATA_MODEL_QUANT"))
+ENGINE_KV = os.environ.get("STRATA_KV", _default("STRATA_KV"))
+ENGINE_VISION = os.environ.get("STRATA_VISION", _default("STRATA_VISION"))
+# Safe RAM engine args:
+#   --resident-experts: only keep in RAM the experts that the GPU VRAM cache does not hold (~11 GiB saved vs full 23.4 GiB arena)
+#   --ram-keep-gib: leave at least N GiB of host RAM free
+#   --kv-grow: allocate KV memory dynamically as conversations grow
+SAFE_RAM_STRATA_SET = f"resident-experts=on ram-keep-gib={RAM_KEEP_GIB} kv-grow=on vram-reserve-mib={VRAM_RESERVE_MIB}"
+CONFIG_IN_VOLUME = f"/data/config/{RUN_CONFIG_BASENAME}"
+CONFIG_INSTALL_IN_VOLUME = f"/data/install/{RUN_CONFIG_BASENAME}"
+CONFIG_LAUNCH_IN_VOLUME = "/data/state/strata/launch/docker.json"
+CONFIG_CANDIDATES_IN_VOLUME = [
+    CONFIG_IN_VOLUME,
+    CONFIG_INSTALL_IN_VOLUME,
+    CONFIG_LAUNCH_IN_VOLUME,
+]
+RUN_DEFAULTS_IN_VOLUME = "/data/config/strata/run-defaults.json"
+# Engine defaults to greedy decoding (temp=0) when the run config says nothing about sampling;
+# on an IQ1_M quant that collapses into repetition loops inside <think>. Bake explicit
+# defaults into the run config's top-level "sampling" block (read by serve/server.py's
+# sampling_defaults_from_config) the same way the VRAM reservation is baked.
+# Sampling defaults baked into the run config (the engine falls back to greedy
+# temp=0 otherwise). Values live in config/strata.env; override per run via
+# the environment (STRATA_SAMPLING_*). Types matter: temperature/top_p/presence
+# penalty stay floats, top_k stays int (the patch script embeds repr()).
+SAMPLING_DEFAULTS = {
+    "temperature": float(os.environ.get("STRATA_SAMPLING_TEMPERATURE", _default("STRATA_SAMPLING_TEMPERATURE"))),
+    "top_p": float(os.environ.get("STRATA_SAMPLING_TOP_P", _default("STRATA_SAMPLING_TOP_P"))),
+    "top_k": int(os.environ.get("STRATA_SAMPLING_TOP_K", _default("STRATA_SAMPLING_TOP_K"))),
+    "presence_penalty": float(os.environ.get("STRATA_SAMPLING_PRESENCE_PENALTY", _default("STRATA_SAMPLING_PRESENCE_PENALTY"))),
+}
+LEGACY_BAD_SAMPLING_ARGS = ["--temp", "--top-p", "--top-k", "--presence-penalty"]
+# Thinking budget: caps the <think> block so it terminates instead of streaming
+# until max_tokens. Values live in config/strata.env (STRATA_REASONING_*).
+REASONING_KEYS = {
+    "reasoning_budget_tokens": int(os.environ.get("STRATA_REASONING_BUDGET_TOKENS", _default("STRATA_REASONING_BUDGET_TOKENS"))),
+    "reasoning_effort": os.environ.get("STRATA_REASONING_EFFORT", _default("STRATA_REASONING_EFFORT")),
+}
+# First loads are minutes, not seconds (experts stream into RAM at single-digit
+# GiB/s); keep this generous. Per-run numbers are measured at runtime in start().
+START_TIMEOUT_S = int(os.environ.get("STRATA_START_TIMEOUT_S", _default("STRATA_START_TIMEOUT_S")))
+
+
+def load_stats(elapsed_s):
+    """Sum the GGUF weight bytes in the data volume and render a measured summary.
+
+    Returns None when the probe fails (volume missing, docker hiccup) so the
+    caller can fall back to the elapsed-only message. Figures come from THIS run
+    instead of a one-time measurement baked into the message that goes stale as
+    models or GPUs change.
+    """
+    try:
+        kb = float(
+            subprocess.check_output(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "-v",
+                    f"{DATA_VOLUME}:/data",
+                    "alpine",
+                    "sh",
+                    "-c",
+                    "find /data -name '*.gguf' -exec du -sk {} + 2>/dev/null | awk '{s+=$1} END{print s+0}'",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+            ).strip()
+        )
+    except Exception:
+        return None
+    if kb <= 0 or elapsed_s <= 0:
+        return None
+    gib = kb / 1024 / 1024
+    rate = gib / elapsed_s
+    return f"loaded {gib:.2f} GiB in {elapsed_s} s (~{rate:.2f} GiB/s this run)"
 
 
 def get_base_url():
@@ -39,8 +160,7 @@ def get_root_url():
 def is_container_running():
     try:
         out = subprocess.check_output(
-            ["docker", "ps", "-q", "-f", f"name=^/{CONTAINER_NAME}$"],
-            text=True
+            ["docker", "ps", "-q", "-f", f"name=^/{CONTAINER_NAME}$"], text=True
         ).strip()
         return bool(out)
     except Exception:
@@ -50,8 +170,7 @@ def is_container_running():
 def is_image_available():
     try:
         out = subprocess.check_output(
-            ["docker", "images", "-q", IMAGE_NAME],
-            text=True
+            ["docker", "images", "-q", IMAGE_NAME], text=True
         ).strip()
         return bool(out)
     except Exception:
@@ -60,17 +179,41 @@ def is_image_available():
 
 def get_gpu_cuda_arch():
     try:
-        cap = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
-            text=True
-        ).strip().split("\n")[0]
+        cap = (
+            subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+                text=True,
+            )
+            .strip()
+            .split("\n")[0]
+        )
         # E.g. '8.6' -> '86'
         arch = cap.replace(".", "")
         if arch.isdigit():
             return arch
     except Exception:
         pass
-    return "86"
+    return CUDA_ARCH_FALLBACK
+
+
+def get_strata_commit():
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(STRATA_DIR), "rev-parse", "HEAD"], text=True
+        ).strip()
+    except Exception:
+        return "dev"
+
+
+def get_dockerfile_path():
+    # Upstream Strata moved the source Dockerfile to tools/docker/Dockerfile.src
+    src_df = STRATA_DIR / "tools" / "docker" / "Dockerfile.src"
+    if src_df.exists():
+        return src_df
+    root_df = STRATA_DIR / "Dockerfile"
+    if root_df.exists():
+        return root_df
+    return src_df
 
 
 def build_image_if_needed():
@@ -79,13 +222,27 @@ def build_image_if_needed():
 
     print(f"[Strata Setup] Docker image '{IMAGE_NAME}' not found.")
     arch = get_gpu_cuda_arch()
-    print(f"[Strata Setup] Building Docker image '{IMAGE_NAME}' with CUDA_ARCHITECTURES={arch}...")
-    print("[Strata Setup] Note: This may take several minutes on the first run while the C++ engine compiles.")
+    commit = get_strata_commit()
+    dockerfile = get_dockerfile_path()
+    print(
+        f"[Strata Setup] Building Docker image '{IMAGE_NAME}' with CUDA_ARCHITECTURES={arch} (commit {commit[:9]})..."
+    )
+    print(
+        "[Strata Setup] Note: This may take several minutes on the first run while the C++ engine compiles."
+    )
 
     build_cmd = [
-        "docker", "build", "-t", IMAGE_NAME,
-        "--build-arg", f"CUDA_ARCHITECTURES={arch}",
-        str(STRATA_DIR)
+        "docker",
+        "build",
+        "-t",
+        IMAGE_NAME,
+        "-f",
+        str(dockerfile),
+        "--build-arg",
+        f"STRATA_COMMIT={commit}",
+        "--build-arg",
+        f"CUDA_ARCHITECTURES={arch}",
+        str(STRATA_DIR),
     ]
     try:
         subprocess.check_call(build_cmd)
@@ -97,40 +254,214 @@ def build_image_if_needed():
 
 
 def patch_vram_if_needed():
-    """Ensure /data/config/strata-coder-iq1_m.json inside strata-data has the 2048 MiB reserve."""
+    """Ensure the run config inside strata-data has the VRAM reserve and safe RAM flags."""
     try:
         check_script = f"""
-if [ -f {CONFIG_IN_VOLUME} ]; then
-    grep -q '"2048"' {CONFIG_IN_VOLUME} && echo "ALREADY_PATCHED" || echo "NEEDS_PATCH"
-else
-    echo "NO_CONFIG_YET"
-fi
+found=0
+needs=0
+for f in {CONFIG_IN_VOLUME} {CONFIG_INSTALL_IN_VOLUME} {CONFIG_LAUNCH_IN_VOLUME}; do
+    if [ -f "$f" ]; then
+        found=1
+        grep -q '\"{VRAM_RESERVE_MIB}\"' "$f" || needs=1
+        grep -q -- '--resident-experts' "$f" || needs=1
+    fi
+done
+if [ "$found" = "0" ]; then echo "NO_CONFIG_YET"
+elif [ "$needs" = "1" ]; then echo "NEEDS_PATCH"
+else echo "ALREADY_PATCHED"; fi
 """
         res = subprocess.check_output(
-            ["docker", "run", "--rm", "-v", "strata-data:/data", "alpine", "sh", "-c", check_script],
-            text=True
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{DATA_VOLUME}:/data",
+                "alpine",
+                "sh",
+                "-c",
+                check_script,
+            ],
+            text=True,
         ).strip()
 
         if res == "NEEDS_PATCH":
-            print(f"[Strata Setup] Applying VRAM reservation patch ({VRAM_RESERVE_MIB} MiB) to strata-data volume...")
-            patch_script = f"""
-apk add --no-cache jq >/dev/null 2>&1
-jq '.args += ["--vram-reserve-mib", "{VRAM_RESERVE_MIB}"]' {CONFIG_IN_VOLUME} > /tmp/patched.json
-mv /tmp/patched.json {CONFIG_IN_VOLUME}
-"""
-            subprocess.check_call(
-                ["docker", "run", "--rm", "-v", "strata-data:/data", "alpine", "sh", "-c", patch_script]
+            print(
+                f"[Strata Setup] Applying VRAM reservation ({VRAM_RESERVE_MIB} MiB) & RAM safety limits "
+                f"(--resident-experts --ram-keep-gib {RAM_KEEP_GIB} --kv-grow) to {DATA_VOLUME} volume..."
             )
-            print("[Strata Setup] VRAM reservation patch applied successfully.")
+            py_patch = (
+                "import json, os\n"
+                f"for p in {CONFIG_CANDIDATES_IN_VOLUME!r}:\n"
+                "    if not os.path.isfile(p):\n"
+                "        continue\n"
+                "    cfg = json.load(open(p))\n"
+                "    for key in ('args', 'user_args'):\n"
+                "        a = list(cfg.get(key) or [])\n"
+                f"        if '--vram-reserve-mib' in a:\n"
+                "            idx = len(a) - 1 - a[::-1].index('--vram-reserve-mib')\n"
+                f"            if idx + 1 < len(a): a[idx + 1] = '{VRAM_RESERVE_MIB}'\n"
+                "        else:\n"
+                f"            a += ['--vram-reserve-mib', '{VRAM_RESERVE_MIB}']\n"
+                "        if '--resident-experts' not in a:\n"
+                "            a.append('--resident-experts')\n"
+                "        if '--ram-keep-gib' in a:\n"
+                "            idx = a.index('--ram-keep-gib')\n"
+                f"            if idx + 1 < len(a): a[idx + 1] = '{RAM_KEEP_GIB}'\n"
+                "        else:\n"
+                f"            a += ['--ram-keep-gib', '{RAM_KEEP_GIB}']\n"
+                "        if '--kv-grow' not in a:\n"
+                "            a.append('--kv-grow')\n"
+                "        cfg[key] = a\n"
+                "    json.dump(cfg, open(p, 'w'), indent=2)\n"
+            )
+            subprocess.check_call(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--entrypoint",
+                    "/opt/strata/terminal/python/bin/python3",
+                    "-v",
+                    f"{DATA_VOLUME}:/data",
+                    IMAGE_NAME,
+                    "-c",
+                    py_patch,
+                ]
+            )
+            print("[Strata Setup] VRAM & RAM safety limits applied successfully.")
     except Exception as e:
         # Non-fatal if config doesn't exist yet or alpine fails
-        print(f"[Strata Setup] Note: VRAM patch check skipped ({e})")
+        print(f"[Strata Setup] Note: VRAM/RAM patch check skipped ({e})")
+
+
+def patch_sampling_if_needed(force=False):
+    """Sampling + thinking-budget defaults in the run config on the strata-data volume.
+
+    serve/server.py reads default sampling parameters from the top-level `"sampling"` dict
+    (`sampling_defaults_from_config(cfg)`), NOT from `.args` (which goes directly to the C++
+    engine binary and rejects `--temp` / `--presence-penalty`). Also writes
+    `/data/config/strata/run-defaults.json` so Strata 0.2.x `strata launch` carries the defaults
+    across rebuilds of `/data/state/strata/launch/docker.json`.
+    """
+    check_script = f"""
+found=0
+needs=0
+for f in {CONFIG_IN_VOLUME} {CONFIG_INSTALL_IN_VOLUME} {CONFIG_LAUNCH_IN_VOLUME}; do
+    if [ -f "$f" ]; then
+        found=1
+        if grep -q -- '--temp\\|--presence-penalty' "$f"; then
+            needs=1
+        elif ! (grep -q '"sampling"' "$f" && grep -q '"presence_penalty"' "$f" && grep -q '"reasoning_budget_tokens"' "$f"); then
+            needs=1
+        fi
+    fi
+done
+# run-defaults.json is what Strata 0.2.x re-reads when it rebuilds docker.json on launch, so
+# it must carry the FULL default set. A file that predates the presence_penalty / reasoning_effort
+# keys would silently drop both back onto the engine (greedy temp + unbounded 10k+ token <think>).
+if [ ! -f {RUN_DEFAULTS_IN_VOLUME} ] || ! grep -q '"presence_penalty"' {RUN_DEFAULTS_IN_VOLUME} || ! grep -q '"reasoning_effort"' {RUN_DEFAULTS_IN_VOLUME}; then needs=1; fi
+if [ "$found" = "0" ]; then echo "NO_CONFIG_YET"
+elif [ "$needs" = "1" ]; then echo "NEEDS_PATCH"
+else echo "ALREADY_PATCHED"; fi
+"""
+    try:
+        res = (
+            "NEEDS_PATCH"
+            if force
+            else subprocess.check_output(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "-v",
+                    f"{DATA_VOLUME}:/data",
+                    "alpine",
+                    "sh",
+                    "-c",
+                    check_script,
+                ],
+                text=True,
+            ).strip()
+        )
+
+        if res == "NEEDS_PATCH":
+            print(
+                f"[Strata Setup] Writing sampling defaults (temp={SAMPLING_DEFAULTS['temperature']}, "
+                f"top_p={SAMPLING_DEFAULTS['top_p']}, top_k={SAMPLING_DEFAULTS['top_k']}, "
+                f"presence_penalty={SAMPLING_DEFAULTS['presence_penalty']}) and thinking budget "
+                f"into {DATA_VOLUME} volume..."
+            )
+            py_patch = (
+                "import json, os\n"
+                "sampling_seen = {}\n"
+                f"bad = set({LEGACY_BAD_SAMPLING_ARGS!r})\n"
+                f"for p in {CONFIG_CANDIDATES_IN_VOLUME!r}:\n"
+                "    if not os.path.isfile(p):\n"
+                "        continue\n"
+                "    cfg = json.load(open(p))\n"
+                "    args = cfg.get('args', [])\n"
+                "    clean = []\n"
+                "    i = 0\n"
+                "    while i < len(args):\n"
+                "        if args[i] in bad:\n"
+                "            i += 2\n"
+                "        else:\n"
+                "            clean.append(args[i])\n"
+                "            i += 1\n"
+                "    cfg['args'] = clean\n"
+                "    s = dict(cfg.get('sampling') or {})\n"
+                "    sampling_seen.update(s)\n"
+                f"    s.update({SAMPLING_DEFAULTS!r})\n"
+                "    cfg['sampling'] = s\n"
+                f"    cfg.update({REASONING_KEYS!r})\n"
+                "    cfg['fit_max_tokens'] = True\n"
+                "    cfg['api_monitor'] = True\n"
+                "    cfg['api_key'] = 'none'\n"
+                "    json.dump(cfg, open(p, 'w'), indent=2)\n"
+                f"rd_path = {RUN_DEFAULTS_IN_VOLUME!r}\n"
+                "os.makedirs(os.path.dirname(rd_path), exist_ok=True)\n"
+                # run-defaults.json must mirror exactly what the run configs got: merge the
+                # sampled params already on disk with SAMPLING_DEFAULTS (presence_penalty included)
+                # and REASONING_KEYS (reasoning_budget_tokens + reasoning_effort), so a later
+                # rebuild of docker.json cannot lose either key.
+                f"rd = {{'sampling': {{**sampling_seen, **{SAMPLING_DEFAULTS!r}}}, "
+                f"**{REASONING_KEYS!r}, 'fit_max_tokens': True, 'api_monitor': True}}\n"
+                "json.dump(rd, open(rd_path, 'w'), indent=2)\n"
+                "preset_path = '/data/config/strata/launch-presets/docker.json'\n"
+                "if os.path.isfile(preset_path):\n"
+                "    pr = json.load(open(preset_path))\n"
+                "    pr['no_key'] = True\n"
+                "    pr['api_key'] = None\n"
+                f"    pr['parallel'] = {PARALLEL_SLOTS}\n"
+                "    json.dump(pr, open(preset_path, 'w'), indent=2)\n"
+            )
+            subprocess.check_call(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--entrypoint",
+                    "/opt/strata/terminal/python/bin/python3",
+                    "-v",
+                    f"{DATA_VOLUME}:/data",
+                    IMAGE_NAME,
+                    "-c",
+                    py_patch,
+                ]
+            )
+            print("[Strata Setup] Sampling/thinking defaults applied successfully.")
+    except Exception as e:
+        # Non-fatal if config doesn't exist yet
+        print(f"[Strata Setup] Note: sampling patch check skipped ({e})")
 
 
 def http_status(path, timeout_s=2):
     """The status code of a GET on the service, or None when the service is not reachable."""
     try:
-        req = urllib.request.Request(f"{get_root_url()}{path}", headers={"User-Agent": "strata-cli"})
+        req = urllib.request.Request(
+            f"{get_root_url()}{path}", headers={"User-Agent": "strata-cli"}
+        )
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return resp.status
     except urllib.error.HTTPError as e:
@@ -148,19 +479,68 @@ jq '.api_monitor = true' {CONFIG_IN_VOLUME} > /tmp/monitor_on.json || exit 1
 mv /tmp/monitor_on.json {CONFIG_IN_VOLUME}
 """
     try:
-        subprocess.check_call(["docker", "run", "--rm", "-v", "strata-data:/data", "alpine", "sh", "-c", script],
-                              text=True)
-        print(f"api_monitor=true saved in {CONFIG_IN_VOLUME}; the monitor records from the next start on.")
+        subprocess.check_call(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{DATA_VOLUME}:/data",
+                "alpine",
+                "sh",
+                "-c",
+                script,
+            ],
+            text=True,
+        )
+        print(
+            f"api_monitor=true saved in {CONFIG_IN_VOLUME}; the monitor records from the next start on."
+        )
         return True
     except subprocess.CalledProcessError as e:
         print(f"Could not update {CONFIG_IN_VOLUME}: {e}")
         return False
 
 
+def get_container_api_key():
+    """Return the API key from STRATA_API_KEY or the running container's /data/state/api-key if present."""
+    env_key = os.environ.get("STRATA_API_KEY", "").strip()
+    if env_key and env_key != "none":
+        return env_key
+    try:
+        out = subprocess.check_output(
+            ["docker", "exec", CONTAINER_NAME, "cat", "/data/state/api-key"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if out and out != "none":
+            return out
+    except Exception:
+        pass
+    return ""
+
+
 def is_service_ready(timeout_s=3):
+    # Check /health first (unauthenticated in both 0.1.x and 0.2.x; returns {"status": "ok", "loaded": true})
+    health_url = f"{get_root_url()}/health"
+    try:
+        req = urllib.request.Request(health_url, headers={"User-Agent": "strata-cli"})
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if resp.status == 200:
+                hdata = json.loads(resp.read().decode())
+                if isinstance(hdata, dict) and hdata.get("loaded") is True:
+                    model_id = hdata.get("model") or _default("STRATA_MODEL")
+                    return True, {"data": [{"id": model_id}]}
+    except Exception:
+        pass
+
     url = f"{get_base_url()}/models"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "strata-cli"})
+        headers = {"User-Agent": "strata-cli"}
+        key = get_container_api_key()
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode())
@@ -174,7 +554,11 @@ def open_in_browser(target_url):
     print(f"Opening browser at: {target_url}")
     for opener in ["xdg-open", "sensible-browser", "google-chrome", "firefox"]:
         if subprocess.run(["which", opener], capture_output=True).returncode == 0:
-            subprocess.Popen([opener, target_url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(
+                [opener, target_url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             return 0
     print(f"Please open {target_url} in your browser.")
     return 0
@@ -182,11 +566,23 @@ def open_in_browser(target_url):
 
 def cmd_build(args):
     arch = get_gpu_cuda_arch()
-    print(f"Building Docker image '{IMAGE_NAME}' with CUDA_ARCHITECTURES={arch}...")
+    commit = get_strata_commit()
+    dockerfile = get_dockerfile_path()
+    print(
+        f"Building Docker image '{IMAGE_NAME}' with CUDA_ARCHITECTURES={arch} (commit {commit[:9]}, Dockerfile: {dockerfile})..."
+    )
     cmd = [
-        "docker", "build", "-t", IMAGE_NAME,
-        "--build-arg", f"CUDA_ARCHITECTURES={arch}",
-        str(STRATA_DIR)
+        "docker",
+        "build",
+        "-t",
+        IMAGE_NAME,
+        "-f",
+        str(dockerfile),
+        "--build-arg",
+        f"STRATA_COMMIT={commit}",
+        "--build-arg",
+        f"CUDA_ARCHITECTURES={arch}",
+        str(STRATA_DIR),
     ]
     return subprocess.call(cmd)
 
@@ -208,41 +604,79 @@ def cmd_start(args):
     # 2. Patch VRAM reservation if needed
     patch_vram_if_needed()
 
+    # 3. Sampling + thinking-budget defaults (greedy temp=0 is the engine default)
+    patch_sampling_if_needed()
+
     print(f"Starting Strata container '{CONTAINER_NAME}' in background...")
     cmd = [
-        "docker", "run", "-d", "--rm", "--gpus", "all",
-        "--name", CONTAINER_NAME,
-        "-p", f"{DEFAULT_PORT}:8080",
-        "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges:true",
-        "--pids-limit", "1024",
-        "--ulimit", "memlock=-1",
-        "-v", "strata-data:/data",
-        "-e", "FAMILY=coder",
-        "-e", "MODEL=IQ1_M",
-        "-e", "CONTEXT=131072",
-        "-e", "KV=int8",
-        "-e", "VISION=yes",
-        "--stop-timeout", "60",
-        IMAGE_NAME
+        "docker",
+        "run",
+        "-d",
+        "--rm",
+        "--gpus",
+        "all",
+        "--name",
+        CONTAINER_NAME,
+        "-p",
+        f"{DEFAULT_PORT}:{DEFAULT_PORT}",
+        "--cap-drop",
+        CAP_DROP,
+        "--security-opt",
+        SECURITY_OPT,
+        "--pids-limit",
+        str(PIDS_LIMIT),
+        "--ulimit",
+        MEMLIMIT,
+        "-v",
+        f"{DATA_VOLUME}:/data",
+        "-e",
+        f"FAMILY={ENGINE_FAMILY}",
+        "-e",
+        f"MODEL={ENGINE_QUANT}",
+        "-e",
+        f"CONTEXT={CONTEXT_SIZE}",
+        "-e",
+        f"KV={ENGINE_KV}",
+        "-e",
+        f"VISION={ENGINE_VISION}",
+        "-e",
+        f"PARALLEL={PARALLEL_SLOTS}",
+        "-e",
+        f"STRATA_SET={SAFE_RAM_STRATA_SET}",
+        "--stop-timeout",
+        str(STOP_GRACE_S),
+        IMAGE_NAME,
     ]
     subprocess.check_call(cmd)
-    print("Container started. Loading model weights into RAM and part into VRAM "
-          "(measured: 23.42 GiB at 2.61 GiB/s = 253 s on an RTX 3090, plus the GPU cache fill; "
-          "the PC may be slow meanwhile) ...")
+    print(
+        "Container started. Loading model weights into RAM and part into VRAM; "
+        "the PC may be slow meanwhile ..."
+    )
 
     # Monitor startup
     start_time = time.time()
     for elapsed in range(1, START_TIMEOUT_S + 1):
         ready, data = is_service_ready(timeout_s=1)
         if ready:
-            print(f"Strata service is ready! (Took {elapsed}s)")
+            stats = load_stats(elapsed)
+            if stats:
+                print(f"Strata service is ready! (Took {elapsed}s; {stats})")
+            else:
+                print(f"Strata service is ready! (Took {elapsed}s)")
             if isinstance(data, dict) and "data" in data:
                 models = [m.get("id") for m in data["data"]]
                 print(f"Available model(s): {', '.join(models)}")
             # Re-check patch in case it was a fresh setup.py initialization
             patch_vram_if_needed()
+            patch_sampling_if_needed()
             return 0
+
+        # Fail fast if the container exited (remember --rm removes it right after exit)
+        if not is_container_running():
+            print(
+                f"Error: Container '{CONTAINER_NAME}' exited unexpectedly during startup."
+            )
+            return 1
 
         # Show the engine's own progress line from the container log; VRAM stays flat
         # while the experts load into system RAM, so nvidia-smi is not a good signal here.
@@ -250,7 +684,8 @@ def cmd_start(args):
             try:
                 tail = subprocess.check_output(
                     ["docker", "logs", "-n", "1", CONTAINER_NAME],
-                    text=True, stderr=subprocess.DEVNULL
+                    text=True,
+                    stderr=subprocess.DEVNULL,
                 ).strip()
             except Exception:
                 tail = ""
@@ -258,8 +693,12 @@ def cmd_start(args):
 
         time.sleep(1)
 
-    print(f"Warning: Container started, but model service did not become ready within {START_TIMEOUT_S}s.")
-    print(f"The model may still be loading; check logs with: docker logs {CONTAINER_NAME}")
+    print(
+        f"Warning: Container started, but model service did not become ready within {START_TIMEOUT_S}s."
+    )
+    print(
+        f"The model may still be loading; check logs with: docker logs {CONTAINER_NAME}"
+    )
     return 1
 
 
@@ -268,7 +707,7 @@ def cmd_stop(args):
         print(f"Container '{CONTAINER_NAME}' is not running.")
         return 0
     print(f"Stopping container '{CONTAINER_NAME}'...")
-    subprocess.run(["docker", "stop", "-t", "60", CONTAINER_NAME])
+    subprocess.run(["docker", "stop", "-t", str(STOP_GRACE_S), CONTAINER_NAME])
     print("Stopped.")
     return 0
 
@@ -285,8 +724,12 @@ def cmd_status(args):
     # Check GPU VRAM
     try:
         smi = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader"],
-            text=True
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.used,memory.total",
+                "--format=csv,noheader",
+            ],
+            text=True,
         ).strip()
         print(f"GPU Status: {smi}")
     except Exception:
@@ -305,7 +748,9 @@ def cmd_status(args):
     # Check Sandbox Runner
     sandbox_runner = shutil.which("agents")
     if sandbox_runner:
-        print(f"\nSandbox Runner: AVAILABLE at {sandbox_runner} (runs pi, goose, crush, hermes in isolation)")
+        print(
+            f"\nSandbox Runner: AVAILABLE at {sandbox_runner} (runs pi, goose, crush, hermes in isolation)"
+        )
     return 0
 
 
@@ -343,6 +788,39 @@ def cmd_monitor(args):
     return open_in_browser(f"{get_root_url()}/#monitor")
 
 
+def cmd_patch_sampling(args):
+    """Force the sampling/thinking defaults and VRAM/RAM limits into the run config and print the result."""
+    patch_vram_if_needed()
+    patch_sampling_if_needed(force=True)
+    show_script = f"""
+found=0
+for f in {CONFIG_INSTALL_IN_VOLUME} {CONFIG_LAUNCH_IN_VOLUME} {CONFIG_IN_VOLUME}; do
+    if [ -f "$f" ]; then found=1; echo "=== $f ==="; cat "$f"; echo; fi
+done
+if [ "$found" = "0" ]; then echo "no run config yet"; fi
+"""
+    try:
+        out = subprocess.check_output(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{DATA_VOLUME}:/data",
+                "alpine",
+                "sh",
+                "-c",
+                show_script,
+            ],
+            text=True,
+        )
+        print(out)
+    except Exception as e:
+        print(f"Could not read {CONFIG_IN_VOLUME}: {e}")
+        return 1
+    return 0
+
+
 def cmd_api_monitor(args):
     """The standalone monitor page at /api-monitor, which the server only serves with the monitor on."""
     status = http_status("/api-monitor")
@@ -351,13 +829,41 @@ def cmd_api_monitor(args):
         return 1
     if status != 200:
         if not getattr(args, "enable", False):
-            print("The API request monitor is off, so /api-monitor answers 404: it keeps the last 100 requests'")
-            print("prompts and answers in memory, and is opt-in. Run `strata api-monitor --enable` to turn it on")
-            print("(saves api_monitor=true in the run config and restarts the service).")
+            print(
+                "The API request monitor is off, so /api-monitor answers 404: it keeps the last 100 requests'"
+            )
+            print(
+                "prompts and answers in memory, and is opt-in. Run `strata api-monitor --enable` to turn it on"
+            )
+            print(
+                "(saves api_monitor=true in the run config and restarts the service)."
+            )
             return 1
         if not turn_monitor_on(args):
             return 1
     return open_in_browser(f"{get_root_url()}/api-monitor")
+
+
+def get_engine_version():
+    try:
+        out = subprocess.check_output(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--entrypoint",
+                "sh",
+                IMAGE_NAME,
+                "-c",
+                "if [ -x /opt/strata/terminal/bin/strata ]; then /opt/strata/terminal/bin/strata --version; "
+                "elif [ -x /opt/strata/engine/strata ]; then /opt/strata/engine/strata --version; fi",
+            ],
+            text=True,
+            stderr=subprocess.STDOUT,
+        ).strip()
+        return out
+    except Exception:
+        return "strata (container image not built)"
 
 
 def main():
@@ -374,8 +880,12 @@ Examples:
   strata open               Open Admin Web UI in browser
   strata monitor            Open the chat page's Monitor tab (#monitor)
   strata api-monitor        Open the standalone API Monitor page (/api-monitor)
+  strata patch-sampling     Write sampling + thinking-budget defaults into the run config
   strata completion install Install shell completions to ~/.zshrc & ~/.bashrc
-        """
+        """,
+    )
+    parser.add_argument(
+        "-V", "--version", action="store_true", help="Show Strata engine version"
     )
     subparsers = parser.add_subparsers(dest="command")
 
@@ -385,19 +895,43 @@ Examples:
     subparsers.add_parser("status", help="Check status of container and service API")
     subparsers.add_parser("build", help="Build or rebuild Strata Docker image")
     subparsers.add_parser("open", help="Open Strata Admin Web UI in browser")
-    monitor_parser = subparsers.add_parser("monitor", help="Open the chat page's Monitor tab (#monitor)")
-    monitor_parser.add_argument("--enable", action="store_true",
-                                help="turn the monitor on first (saves api_monitor=true in the run config and restarts)")
+    monitor_parser = subparsers.add_parser(
+        "monitor", help="Open the chat page's Monitor tab (#monitor)"
+    )
+    monitor_parser.add_argument(
+        "--enable",
+        action="store_true",
+        help="turn the monitor on first (saves api_monitor=true in the run config and restarts)",
+    )
 
-    api_monitor_parser = subparsers.add_parser("api-monitor",
-                                               help="Open the standalone API Monitor page (/api-monitor)")
-    api_monitor_parser.add_argument("--enable", action="store_true",
-                                    help="turn the monitor on first (saves api_monitor=true in the run config and restarts)")
+    api_monitor_parser = subparsers.add_parser(
+        "api-monitor", help="Open the standalone API Monitor page (/api-monitor)"
+    )
+    api_monitor_parser.add_argument(
+        "--enable",
+        action="store_true",
+        help="turn the monitor on first (saves api_monitor=true in the run config and restarts)",
+    )
 
-    comp_parser = subparsers.add_parser("completion", help="Generate or install shell completion")
-    comp_parser.add_argument("shell", choices=["bash", "zsh", "install"], help="Shell type or 'install' to add to rc files")
+    subparsers.add_parser(
+        "patch-sampling",
+        help="Write sampling + thinking-budget defaults into the run config",
+    )
+
+    comp_parser = subparsers.add_parser(
+        "completion", help="Generate or install shell completion"
+    )
+    comp_parser.add_argument(
+        "shell",
+        choices=["bash", "zsh", "install"],
+        help="Shell type or 'install' to add to rc files",
+    )
 
     args = parser.parse_args()
+
+    if getattr(args, "version", False):
+        print(get_engine_version())
+        sys.exit(0)
 
     if args.command == "start":
         sys.exit(cmd_start(args))
@@ -415,6 +949,8 @@ Examples:
         sys.exit(cmd_monitor(args))
     elif args.command == "api-monitor":
         sys.exit(cmd_api_monitor(args))
+    elif args.command == "patch-sampling":
+        sys.exit(cmd_patch_sampling(args))
     elif args.command == "completion":
         sys.exit(cmd_completion(args))
     else:

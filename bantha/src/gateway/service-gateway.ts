@@ -60,6 +60,7 @@ export async function startServiceGateway(
       name: s.name,
       listen_port: proxyPort,
       upstream: s.upstream,
+      alt_upstream: s.alt_upstream || '',
       allowed_endpoints: s.allowed_endpoints || ['/v1/*', '/health'],
       blocked_endpoints: s.blocked_endpoints || ['/web/*', '/metrics', '/config', '/mcp', '/api/*'],
       block_action: s.block_action || 'drop',

@@ -55,8 +55,11 @@ if [ -n "$NET_PLAN" ]; then
             python3 /opt/sandbox/dns-gate.py "$NET_PLAN" >/dev/null 2>&1 &
             DNS_PID=$!
 
-            # Redirect unprivileged outbound UDP 53 to 127.0.0.1:5300 (DNS gate)
-            iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports 5300
+            # Redirect unprivileged outbound UDP 53 to the DNS gate at the plan's gatePort
+            DNS_GATE_PORT=$(python3 -c "import json, sys; d=json.loads(sys.argv[1]); print(d.get('dns', {}).get('gatePort', ''))" "$NET_PLAN")
+            if [ -n "$DNS_GATE_PORT" ]; then
+            iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports "$DNS_GATE_PORT"
+            fi
 
             # Allow root DNS gate process exclusively to make outbound UDP 53 to configured upstreams
             UPSTREAMS=$(python3 -c "import json, sys; d=json.loads(sys.argv[1]); print(' '.join(d.get('dns', {}).get('upstreamServers', [])))" "$NET_PLAN")
@@ -234,6 +237,24 @@ fi
 unset INFERENCE_PROVIDER INFERENCE_MODEL INFERENCE_BASE_URL INFERENCE_CONTEXT_WINDOW INFERENCE_MAX_TOKENS INFERENCE_API_KEY
 
 chown -R "$HOST_UID:$HOST_GID" /home/sandbox 2>/dev/null || true
+
+# If a gateway unix socket exists from an abruptly-terminated container session,
+# verify whether a process is actually listening before removing stale lock artifacts.
+# This prevents a second running container from clobbering an active gateway.
+if [ -S /home/sandbox/.hermes/gateway.sock ]; then
+    if ! python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect("/home/sandbox/.hermes/gateway.sock")' 2>/dev/null; then
+        rm -f /home/sandbox/.hermes/gateway.sock \
+              /home/sandbox/.hermes/gateway.sock.path \
+              /home/sandbox/.hermes/gateway.pid \
+              /home/sandbox/.hermes/gateway.lock \
+              /home/sandbox/.hermes/gateway_state.json 2>/dev/null || true
+    fi
+elif [ -d /home/sandbox/.hermes ]; then
+    # No socket exists, clean up any orphan pid or lock markers if left behind
+    rm -f /home/sandbox/.hermes/gateway.pid \
+          /home/sandbox/.hermes/gateway.lock \
+          /home/sandbox/.hermes/gateway.sock.path 2>/dev/null || true
+fi
 
 # Execute target command as non-root user matching host
 if [ $# -gt 0 ]; then
