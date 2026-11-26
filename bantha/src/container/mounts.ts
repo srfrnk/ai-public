@@ -70,7 +70,7 @@ export class MountPlanner {
 
       let targetContainerPath = `/home/sandbox/.agent-state/${agentName}`;
       if (agentName === 'hermes') {
-        targetContainerPath = '/home/sandbox/.hermes';
+        targetContainerPath = '/home/sandbox/.hermes-host';
       } else if (agentName === 'pi') {
         targetContainerPath = '/home/sandbox/.pi';
       } else if (agentName === 'crush') {

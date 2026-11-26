@@ -153,6 +153,26 @@ fi
 
 export HOME=/home/sandbox
 export USER=sandbox
+export HERMES_HOME="${HERMES_HOME:-/home/sandbox/.hermes}"
+export HERMES_WRITE_SAFE_ROOT="${HERMES_WRITE_SAFE_ROOT:-/home/sandbox/.hermes}"
+
+# If /home/sandbox/.hermes-host is mounted, populate /home/sandbox/.hermes as a container-local
+# directory symlinking persistent files and directories from .hermes-host.
+# This prevents gateway.lock, gateway.sock, and runtime lock conflicts between concurrent containers
+# while sharing state.db, sessions, memories, and configuration.
+if [ -d /home/sandbox/.hermes-host ]; then
+    mkdir -p /home/sandbox/.hermes
+    for item in /home/sandbox/.hermes-host/* /home/sandbox/.hermes-host/.*; do
+        base=$(basename "$item")
+        if [ "$base" != "." ] && [ "$base" != ".." ] && [ "$base" != "*" ]; then
+            if [ ! -e "/home/sandbox/.hermes/$base" ]; then
+                ln -s "$item" "/home/sandbox/.hermes/$base" 2>/dev/null || true
+            fi
+        fi
+    done
+    rm -f /home/sandbox/.hermes/gateway* 2>/dev/null || true
+    chmod 0700 /home/sandbox/.hermes 2>/dev/null || true
+fi
 
 # Fix ownership of container home directory if mounted or created
 chown -R "$HOST_UID:$HOST_GID" /home/sandbox 2>/dev/null || true

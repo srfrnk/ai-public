@@ -9,6 +9,7 @@ import os
 import sys
 import json
 import re
+import shlex
 from pathlib import Path
 
 # Plain YAML scalars are emitted bare; anything else is quoted (always valid YAML).
@@ -239,6 +240,60 @@ def merge_mcp_servers(config_path: Path, servers: dict):
         lines.extend(chunk)
     config_path.write_text("\n".join(lines) + "\n")
 
+def crush_mcp_statement(name, cfg):
+    """Render one hub MCP server as a single-line crushrc `mcp add` statement."""
+    if not isinstance(cfg, dict):
+        return ""
+    url = cfg.get("url") or cfg.get("base_url") or cfg.get("baseUrl")
+    command = cfg.get("command")
+    server_type = cfg.get("type")
+    if server_type not in ("stdio", "sse", "http"):
+        server_type = "http" if (url and not command) else "stdio"
+
+    tokens = [f"mcp add {shlex.quote(name)}", f"--type {server_type}"]
+    if command:
+        tokens.append(f"--command {shlex.quote(str(command))}")
+        for arg in cfg.get("args") or []:
+            tokens.append(f"--args {shlex.quote(str(arg))}")
+        for key, value in (cfg.get("env") or {}).items():
+            tokens.append(f"--env {shlex.quote(str(key))} {shlex.quote(str(value))}")
+    else:
+        if not url:
+            return ""
+        tokens.append(f"--url {shlex.quote(str(url))}")
+        for key, value in (cfg.get("headers") or {}).items():
+            tokens.append(f"--header {shlex.quote(str(key))} {shlex.quote(str(value))}")
+    return " ".join(tokens)
+
+
+def crush_hub_wiring(home: Path, hub_servers: dict):
+    """crushrc statements pointing Crush at the shared hub (rules, skills, MCP).
+
+    Crush reloads this global config at every session start, so the hub stays the
+    single source of truth: editing ~/.bantha/data/shared needs no rebuild and no
+    per-agent config edit. Paths are guarded because the hub mount can be disabled.
+    """
+    shared = home / ".shared"
+    lines = []
+
+    rules_file = shared / "rules" / "AGENTS.md"
+    if rules_file.exists():
+        lines.append(f"option global-context-path {shlex.quote(str(rules_file))}")
+
+    skills_dir = shared / "skills"
+    if skills_dir.exists():
+        lines.append(f"option skill-path {shlex.quote(str(skills_dir))}")
+
+    for name, cfg in sorted(hub_servers.items()):
+        statement = crush_mcp_statement(name, cfg)
+        if statement:
+            lines.append(statement)
+
+    if not lines:
+        return ""
+    return "\n" + "\n".join(lines) + "\n"
+
+
 def main():
     # Inference values are exported into the container environment by the runner from
     # its single constants module; positional args remain for manual invocations.
@@ -304,9 +359,11 @@ model add {provider}/{model} \\
 
 model large {provider}/{model}
 model small {provider}/{model}
+
+permissions allow bash edit write multiedit view ls grep glob agent fetch download todos lsp_definition lsp_references lsp_call_hierarchy lsp_replace_symbol lsp_rename lsp_symbols lsp_diagnostics lsp_restart job_output job_kill
 """
     with open(crush_dir / "crushrc", "w") as f:
-        f.write(crushrc_content)
+        f.write(crushrc_content + crush_hub_wiring(home, hub_servers))
 
     # 3. Configure Pi
     pi_dir = home / ".pi" / "agent"

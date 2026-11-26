@@ -51,7 +51,7 @@ const plan4 = customPlanner.planMounts('/tmp', 'hermes');
 const sharedRootMount = plan4.mounts.find(m => m.destination === '/home/sandbox/.shared');
 console.assert(sharedRootMount && sharedRootMount.type === 'bind' && sharedRootMount.source.endsWith('/shared'), 'Test 4 Failed: shared root not mounted as bind');
 
-const hermesStateMount = plan4.mounts.find(m => m.destination === '/home/sandbox/.hermes');
-console.assert(hermesStateMount && hermesStateMount.type === 'bind' && hermesStateMount.source.endsWith('/agents/hermes'), 'Test 4 Failed: hermes agent state not mounted directly to ~/.hermes');
+const hermesStateMount = plan4.mounts.find(m => m.destination === '/home/sandbox/.hermes-host');
+console.assert(hermesStateMount && hermesStateMount.type === 'bind' && hermesStateMount.source.endsWith('/agents/hermes'), 'Test 4 Failed: hermes agent state not mounted directly to ~/.hermes-host');
 
 console.log('ALL MOUNT PLANNER TESTS PASSED!');

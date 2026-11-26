@@ -9,7 +9,7 @@ The `bantha` executable is the single entry point for running AI developer agent
 - **Binary Location**: `~/.bantha/bantha` (symlinked from the source directory via `./install.sh`).
 - **Configuration Directory**: `~/.bantha/`
 - **Tuskens Persistent Storage**: `~/.bantha/data/agents/<tusken>`
-- **Shared Skills/MCP/Rules Hub**: `~/.bantha/data/shared/`
+- **Shared Skills/MCP/Rules Hub**: `~/.bantha/data/shared/` — mounted at `~/.shared` in the sandbox and wired into each agent at session start (`rules/AGENTS.md` as global rules, `skills/` as extra skill paths, `mcp/servers.json` as MCP servers).
 
 When installed via `./install.sh`, `~/.bantha` is automatically prepended to your `$PATH`. `agents` is also provided as a shell alias for backward compatibility.
 
