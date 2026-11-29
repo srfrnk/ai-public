@@ -805,6 +805,7 @@ def crush_hub_wiring(home: Path, hub_servers: dict):
     rules_file = shared / "rules" / "AGENTS.md"
     if rules_file.exists():
         lines.append(f"option global-context-path {shlex.quote(str(rules_file))}")
+    lines.append("option context-path ./AGENTS.md")
 
     skills_dir = shared / "skills"
     if skills_dir.exists():
