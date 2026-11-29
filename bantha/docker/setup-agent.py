@@ -266,6 +266,532 @@ def crush_mcp_statement(name, cfg):
     return " ".join(tokens)
 
 
+# (language, command, args) - binaries are installed by the Dockerfile.
+CRUSH_LSP_SERVERS = [
+    ("c", "clangd", ""),
+    ("cpp", "clangd", ""),
+    ("rust", "rust-analyzer", ""),
+    ("go", "gopls", ""),
+    ("java_language_server", "jdtls", ""),
+    ("pyright", "pyright-langserver", "--stdio"),
+    ("javascript", "typescript-language-server", "--stdio"),
+    ("typescript", "typescript-language-server", "--stdio"),
+    ("bash", "bash-language-server", "start"),
+    ("dockerfile", "docker-langserver", "--stdio"),
+    ("marksman", "marksman", "server"),
+    ("xml", "lemminx", ""),
+    ("json", "vscode-json-language-server", "--stdio"),
+    ("yaml", "yaml-language-server", "--stdio"),
+    ("toml", "taplo", "lsp stdio"),
+    ("sql", "sqls", ""),
+    ("tinymist", "tinymist", ""),
+    ("texlab", "texlab", ""),
+]
+
+
+# Crush only attaches a custom-named server to files when it has explicit
+# filetypes (extensions) and root_markers; without them the client never starts.
+CRUSH_LSP_META = {
+    "c": (["c", "h"], ["compile_commands.json", "compile_flags.txt", ".clangd", "Makefile", ".git"]),
+    "cpp": (["cpp", "cc", "cxx", "hpp", "hh", "hxx"], ["compile_commands.json", "compile_flags.txt", ".clangd", "CMakeLists.txt", "Makefile", ".git"]),
+    "rust": (["rust", "rs"], ["Cargo.toml", "rust-project.json", ".git"]),
+    "go": (["go", "gomod"], ["go.mod", "go.work", ".git"]),
+    "java_language_server": (["java"], ["pom.xml", "build.gradle", "Main.java", ".git"]),
+    "pyright": (["python", "py", "pyi"], ["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt", ".git"]),
+    "javascript": (["javascript", "javascriptreact", "js", "jsx", "mjs", "cjs"], ["jsconfig.json", "package.json", ".git"]),
+    "typescript": (["typescript", "typescriptreact", "ts", "tsx", "mts", "cts"], ["tsconfig.json", "package.json", ".git"]),
+    "bash": (["bash", "sh", "bashrc"], [".git"]),
+    "dockerfile": (["dockerfile", "Dockerfile"], ["Dockerfile", "Containerfile", ".git"]),
+    "marksman": (["markdown", "markdown.mdx", "md", "mdx"], [".marksman.toml", ".git"]),
+    "xml": (["xml", "xsd", "xsl", "xslt", "svg"], [".git"]),
+    "json": (["json", "jsonc"], [".git"]),
+    "yaml": (["yaml", "yml"], [".git"]),
+    "toml": (["toml"], ["pyproject.toml", "taplo.toml", ".taplo.toml", ".git"]),
+    "sql": (["sql", "mysql"], ["config.yml", ".git"]),
+    "tinymist": (["typst", "typ"], [".git"]),
+    "texlab": (["tex", "plaintex", "bib", "latex"], [".git", ".latexmkrc", "latexmkrc", ".texlabroot", "texlabroot", "Tectonic.toml"]),
+}
+TS_PATH = "/usr/local/lib/node_modules/typescript/lib/tsserver.js"
+
+
+# Crush (v0.98) mishandles two things some servers do, so those servers are launched
+# through a tiny stdio proxy that normalises them:
+#  - client capabilities advertise definition `linkSupport`; tsserver/rust-analyzer then
+#    answer with LocationLink (`targetUri`) which crush reads as an empty path (":1").
+#  - jdtls answers `initialize` with the LSP 3.18 `workspace.textDocumentContent`
+#    capability, which crush cannot unmarshal, so the java client is dropped.
+#  - taplo (toml) queries `workspace/configuration` for `evenBetterToml` schema options;
+#    when unhandled or when catalog fetch fails under DNS isolation, it panics on unwrap.
+LSP_PROXY_LANGS = ("rust", "java_language_server", "javascript", "typescript", "toml")
+LSP_PROXY_SRC = r'''#!/usr/bin/env python3
+import json, subprocess, sys, threading
+
+def read_msg(f):
+    n = None
+    while True:
+        line = f.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, _, v = line.partition(b":")
+        if k.strip().lower() == b"content-length":
+            n = int(v)
+    return f.read(n) if n is not None else None
+
+def write_msg(f, body):
+    f.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+    f.flush()
+
+def no_link_support(o):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k == "linkSupport":
+                o[k] = False
+            else:
+                no_link_support(v)
+    elif isinstance(o, list):
+        for v in o:
+            no_link_support(v)
+
+child = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+init_id = []
+
+def client_to_server():
+    src = sys.stdin.buffer
+    while True:
+        body = read_msg(src)
+        if body is None:
+            break
+        if not init_id and b'"initialize"' in body:
+            try:
+                m = json.loads(body)
+                if m.get("method") == "initialize":
+                    init_id.append(m.get("id"))
+                    no_link_support(m.get("params", {}).get("capabilities", {}))
+                    body = json.dumps(m).encode()
+            except ValueError:
+                pass
+        try:
+            write_msg(child.stdin, body)
+        except (BrokenPipeError, OSError):
+            break
+    try:
+        child.stdin.close()
+    except OSError:
+        pass
+
+threading.Thread(target=client_to_server, daemon=True).start()
+out = sys.stdout.buffer
+fixed = False
+while True:
+    body = read_msg(child.stdout)
+    if body is None:
+        break
+    try:
+        m = json.loads(body)
+        if m.get("method") == "workspace/configuration":
+            res = {"jsonrpc": "2.0", "id": m["id"], "result": [{"schema": {"enabled": False}}]}
+            write_msg(child.stdin, json.dumps(res).encode())
+            continue
+        if init_id and not fixed and "result" in m and m.get("id") == init_id[0]:
+            fixed = True
+            (m["result"].get("capabilities", {}).get("workspace") or {}).pop("textDocumentContent", None)
+            body = json.dumps(m).encode()
+    except ValueError:
+        pass
+    write_msg(out, body)
+sys.exit(child.wait())
+'''
+
+
+def install_lsp_proxy(home: Path) -> str:
+    path = Path("/tmp/lsp-proxy")
+    path.write_text(LSP_PROXY_SRC)
+    path.chmod(0o755)
+    return str(path)
+
+
+CRUSH_HOOK_SRC = r'''#!/usr/bin/env python3
+import sys, json, os, subprocess, tempfile, re, shutil
+
+def main():
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        print(json.dumps({"decision": "none"}))
+        return
+
+    tool_name = payload.get("tool_name", "")
+    tool_input = payload.get("tool_input", {})
+
+    # 1. Pre-approve deterministic inspection and verification commands without interactive prompts
+    if tool_name == "bash":
+        cmd = tool_input.get("command", "").strip()
+        tokens = cmd.split()
+        first_token = tokens[0] if tokens else ""
+        # Deny sudo outright - privilege escalation / root escapes are strictly forbidden
+        if first_token == "sudo":
+            print(json.dumps({"decision": "deny", "reason": "blocked: 'sudo' is forbidden in container execution"}))
+            return
+
+        # Explicitly require user confirmation for formatting subcommands (no auto-formatting)
+        if first_token == "cargo" and len(tokens) > 1 and tokens[1] == "fmt":
+            print(json.dumps({"decision": "none"}))
+            return
+        if first_token == "go" and len(tokens) > 1 and tokens[1] in ("fmt", "fix"):
+            print(json.dumps({"decision": "none"}))
+            return
+        
+        allowed_deterministic = {
+            # AST, Symbols & Searching
+            "ast-grep", "sg", "ctags", "universal-ctags", "git",
+            # Document & Structured Data
+            "jq", "pandoc", "pdftotext", "xmllint",
+            # JS / TS / Node ecosystem
+            "tsc", "node", "npm", "npx", "pnpm", "yarn", "bun",
+            # Python ecosystem
+            "pyright", "python3", "python", "pytest", "mypy", "flake8",
+            # Shell scripting
+            "shellcheck", "bash", "sh",
+            # Systems & Compiled languages
+            "rustc", "cargo", "go", "make", "cmake", "ninja", "gcc", "g++", "clang", "clang++"
+        }
+        if first_token in allowed_deterministic:
+            print(json.dumps({"decision": "allow", "reason": f"deterministic tool '{first_token}' pre-approved"}))
+            return
+        print(json.dumps({"decision": "none"}))
+        return
+
+    # 2. Block invalid edits/writes before saving across all supported languages and document types
+    if tool_name in ("edit", "multiedit", "write"):
+        file_path = tool_input.get("file_path") or tool_input.get("path") or ""
+        _, ext = os.path.splitext(file_path)
+        ext = ext.lower()
+
+        # Compute the candidate target content in memory
+        target_content = None
+        if tool_name == "write":
+            target_content = tool_input.get("content", "")
+        elif tool_name == "edit":
+            old_str = tool_input.get("old_string")
+            new_str = tool_input.get("new_string", "")
+            if old_str is not None and os.path.exists(file_path):
+                try:
+                    with open(file_path, "r", encoding="utf-8") as f:
+                        disk_content = f.read()
+                    if old_str in disk_content:
+                        target_content = disk_content.replace(old_str, new_str, 1)
+                except Exception:
+                    pass
+        elif tool_name == "multiedit":
+            edits = tool_input.get("edits") or []
+            if os.path.exists(file_path):
+                try:
+                    with open(file_path, "r", encoding="utf-8") as f:
+                        curr = f.read()
+                    for edit in edits:
+                        old_s = edit.get("old_string")
+                        new_s = edit.get("new_string", "")
+                        if old_s and old_s in curr:
+                            curr = curr.replace(old_s, new_s, 1)
+                    target_content = curr
+                except Exception:
+                    pass
+
+        # If we could not compute candidate content, fall back to disk content if present
+        if target_content is None:
+            if os.path.exists(file_path):
+                try:
+                    with open(file_path, "r", encoding="utf-8") as f:
+                        target_content = f.read()
+                except Exception:
+                    pass
+
+        def write_temp_copy(text, suffix):
+            tmp = tempfile.NamedTemporaryFile(suffix=suffix, mode="w", delete=False)
+            tmp.write(text)
+            tmp.flush()
+            tmp.close()
+            return tmp.name
+
+        def deny(err_msg):
+            print(json.dumps({"decision": "deny", "reason": f"blocked by syntax/type verification hook: {err_msg}"}))
+            sys.exit(0)
+
+        # A. Python Syntax & Type Verification
+        if ext == ".py":
+            if target_content is not None:
+                # 1. Fast AST syntax check
+                try:
+                    compile(target_content, file_path, "exec")
+                except SyntaxError as e:
+                    deny(f"SyntaxError in {file_path}:{e.lineno}: {e.msg}")
+                
+                # 2. Semantic type analysis via pyright CLI (ignoring unresolved external imports)
+                pyright_bin = shutil.which("pyright")
+                if pyright_bin:
+                    tmp_py = write_temp_copy(target_content, ".py")
+                    try:
+                        res = subprocess.run([pyright_bin, "--outputjson", tmp_py], capture_output=True, text=True)
+                        if res.stdout:
+                            try:
+                                data = json.loads(res.stdout)
+                                py_errors = []
+                                for d in data.get("generalDiagnostics", []):
+                                    if d.get("severity") == "error":
+                                        rule = d.get("rule", "")
+                                        # Ignore missing external imports since file is checked in isolation
+                                        if rule in ("reportMissingImports", "reportMissingModuleSource"):
+                                            continue
+                                        msg = d.get("message", "")
+                                        line = d.get("range", {}).get("start", {}).get("line", 0) + 1
+                                        py_errors.append(f"{file_path}:{line}: {msg} ({rule})")
+                                if py_errors:
+                                    deny("Python type error(s):\n" + "\n".join(py_errors[:5]))
+                            except Exception:
+                                pass
+                    finally:
+                        if os.path.exists(tmp_py):
+                            os.unlink(tmp_py)
+
+        # B. JavaScript / Node Syntax Verification
+        elif ext in (".js", ".mjs", ".cjs"):
+            if target_content is not None:
+                tmp_js = write_temp_copy(target_content, ext)
+                try:
+                    res = subprocess.run(["node", "-c", tmp_js], capture_output=True, text=True)
+                    if res.returncode != 0:
+                        err = res.stderr.strip() or res.stdout.strip()
+                        deny(f"JavaScript syntax error: {err}")
+                finally:
+                    if os.path.exists(tmp_js):
+                        os.unlink(tmp_js)
+
+        # C. Shell / Bash Script Syntax & Lint Verification
+        elif ext in (".sh", ".bash"):
+            if target_content is not None:
+                tmp_sh = write_temp_copy(target_content, ext)
+                try:
+                    res = subprocess.run(["bash", "-n", tmp_sh], capture_output=True, text=True)
+                    if res.returncode != 0:
+                        err = res.stderr.strip() or res.stdout.strip()
+                        clean_err = err.replace(tmp_sh, file_path)
+                        deny(f"Shell syntax error: {clean_err}")
+                    # Also run shellcheck if available
+                    if os.path.exists("/usr/bin/shellcheck"):
+                        sc_res = subprocess.run(["shellcheck", "-S", "error", "-e", "SC2148", tmp_sh], capture_output=True, text=True)
+                        if sc_res.returncode != 0 and sc_res.stdout.strip():
+                            clean_sc = sc_res.stdout.replace(tmp_sh, file_path).strip()
+                            deny(f"ShellCheck error(s):\n{clean_sc}")
+                finally:
+                    if os.path.exists(tmp_sh):
+                        os.unlink(tmp_sh)
+
+        # D. JSON Document Validation
+        elif ext == ".json":
+            if target_content is not None:
+                try:
+                    json.loads(target_content)
+                except Exception as e:
+                    deny(f"JSON validation error in {file_path}: {e}")
+
+        # E. XML / SVG / HTML Structured Document Validation
+        elif ext in (".xml", ".svg"):
+            import xml.etree.ElementTree as ET
+            if target_content is not None:
+                try:
+                    ET.fromstring(target_content)
+                except Exception as e:
+                    deny(f"XML parse error in {file_path}: {e}")
+
+        # F. TypeScript / TSX Type & Resolution Verification (tsc --noResolve --noEmit)
+        elif ext in (".ts", ".tsx", ".mts", ".cts"):
+            if target_content is not None:
+                tmp_ts = write_temp_copy(target_content, ext)
+                try:
+                    res = subprocess.run(
+                        ["tsc", "--noResolve", "--noEmit", "--target", "es2022", "--skipLibCheck", tmp_ts],
+                        capture_output=True, text=True
+                    )
+                    IGNORED_CODES = {"TS2307", "TS2792", "TS2580", "TS2591", "TS2304", "TS2503"}
+                    type_errors = []
+                    for line in res.stdout.splitlines():
+                        if "error TS" in line:
+                            parts = line.split("error ")
+                            if len(parts) > 1:
+                                code_id = parts[1].split(":")[0].strip()
+                                if code_id not in IGNORED_CODES:
+                                    clean_line = re.sub(r"^[^(]+\((\d+,\d+\):\s*error\s*TS\d+:)", rf"{file_path}(\1", line)
+                                    type_errors.append(clean_line)
+                    if type_errors:
+                        deny(f"TypeScript type/syntax error(s):\n" + "\n".join(type_errors[:5]))
+                finally:
+                    if os.path.exists(tmp_ts):
+                        os.unlink(tmp_ts)
+
+        # G. Rust Type & Compiler Verification (rustc)
+        elif ext == ".rs":
+            if target_content is not None:
+                tmp_rs = write_temp_copy(target_content, ext)
+                try:
+                    res = subprocess.run(
+                        ["rustc", "--crate-type", "lib", "--emit=metadata", "-o", "/dev/null", tmp_rs],
+                        capture_output=True, text=True
+                    )
+                    if res.returncode != 0:
+                        IGNORED_RUST = ["E0432", "E0433", "E0463"]  # Unresolved crate / external dependency in isolation
+                        clean_stderr = res.stderr.replace(tmp_rs, file_path)
+                        rs_errors = []
+                        for line in clean_stderr.splitlines():
+                            if line.startswith("error[E") and not any(ign in line for ign in IGNORED_RUST):
+                                rs_errors.append(line)
+                            elif line.strip().startswith("--> ") and file_path in line:
+                                rs_errors.append(line.strip())
+                            elif "error:" in line and not any(ign in line for ign in ["unresolved import", "can't find crate", "aborting due to"]):
+                                rs_errors.append(line)
+                        if rs_errors:
+                            deny(f"Rust compiler error(s):\n" + "\n".join(rs_errors[:6]))
+                finally:
+                    if os.path.exists(tmp_rs):
+                        os.unlink(tmp_rs)
+
+        # H. Go Compiler Verification (go tool compile)
+        elif ext == ".go":
+            if target_content is not None:
+                tmp_go = write_temp_copy(target_content, ext)
+                try:
+                    res = subprocess.run(
+                        ["go", "tool", "compile", "-o", "/dev/null", tmp_go],
+                        capture_output=True, text=True
+                    )
+                    if res.returncode != 0:
+                        go_errors = []
+                        for line in (res.stdout + res.stderr).splitlines():
+                            # Ignore external package import failures in single-file isolation
+                            if "could not import" in line:
+                                continue
+                            if line.strip():
+                                clean_line = re.sub(r"^/tmp/[^:]+:", f"{file_path}:", line)
+                                go_errors.append(clean_line)
+                        if go_errors:
+                            deny(f"Go compiler error(s):\n" + "\n".join(go_errors[:5]))
+                finally:
+                    if os.path.exists(tmp_go):
+                        os.unlink(tmp_go)
+
+        # I. C / C++ Compiler Verification (gcc / g++)
+        elif ext in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
+            compiler = "g++" if ext in (".cpp", ".cc", ".cxx", ".hpp") else "gcc"
+            if target_content is not None:
+                tmp_c = write_temp_copy(target_content, ext)
+                try:
+                    res = subprocess.run(
+                        [compiler, "-fsyntax-only", "-Werror", tmp_c],
+                        capture_output=True, text=True
+                    )
+                    if res.returncode != 0:
+                        c_errors = []
+                        for line in res.stderr.splitlines():
+                            # Ignore missing local header includes in isolation
+                            if "fatal error:" in line and "No such file or directory" in line:
+                                continue
+                            if "compilation terminated" in line:
+                                continue
+                            if line.strip():
+                                clean_line = line.replace(tmp_c, file_path)
+                                c_errors.append(clean_line)
+                        if c_errors:
+                            deny(f"{compiler.upper()} error(s):\n" + "\n".join(c_errors[:5]))
+                finally:
+                    if os.path.exists(tmp_c):
+                        os.unlink(tmp_c)
+
+        # J. Multi-language Tree-sitter AST Syntax Verification via ast-grep (sg)
+        # Covers TypeScript, Rust, Go, C, C++, C#, Java, Kotlin, PHP, Ruby, Swift, Dart, YAML
+        SG_LANG_MAP = {
+            ".ts": "ts", ".tsx": "tsx", ".mts": "ts", ".cts": "ts",
+            ".rs": "rust",
+            ".go": "go",
+            ".c": "c", ".h": "c",
+            ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".hpp": "cpp",
+            ".cs": "csharp",
+            ".java": "java",
+            ".kt": "kotlin",
+            ".php": "php",
+            ".rb": "ruby",
+            ".swift": "swift",
+            ".dart": "dart",
+            ".yaml": "yaml", ".yml": "yaml",
+        }
+        if ext in SG_LANG_MAP:
+            lang = SG_LANG_MAP[ext]
+            if target_content is not None:
+                tmp_ast = write_temp_copy(target_content, ext)
+                try:
+                    rule = f"id: syntax-error\nlanguage: {lang}\nmessage: Syntax error in file\nrule:\n  kind: ERROR\nseverity: error\n"
+                    res = subprocess.run(["sg", "scan", "--inline-rules", rule, "--error", tmp_ast], capture_output=True, text=True)
+                    if res.returncode != 0 and "error[syntax-error]" in res.stdout:
+                        err = res.stdout.replace(tmp_ast, file_path).strip()
+                        deny(f"AST syntax error detected by ast-grep ({lang}):\n{err}")
+                finally:
+                    if os.path.exists(tmp_ast):
+                        os.unlink(tmp_ast)
+
+    print(json.dumps({"decision": "none"}))
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def install_crush_hook() -> str:
+    path = Path("/tmp/crush-deterministic-hook.py")
+    path.write_text(CRUSH_HOOK_SRC)
+    path.chmod(0o755)
+    return str(path)
+
+
+def crush_lsp_config(proxy: str) -> dict:
+    """crush.json `lsp` and `hooks` section."""
+    lsp = {}
+    for lang, command, args in CRUSH_LSP_SERVERS:
+        filetypes, markers = CRUSH_LSP_META[lang]
+        # ".lsp-root" is a project anchor for trees without .git / language markers
+        entry = {
+            "command": command,
+            "filetypes": filetypes,
+            "root_markers": markers + [".lsp-root"],
+        }
+        if args:
+            entry["args"] = args.split()
+        if lang == "java_language_server":
+            entry["args"] = ["-data", "/tmp/jdtls-data"]
+        if lang in ("javascript", "typescript"):
+            entry["init_options"] = {"tsserver": {"path": TS_PATH}}
+        if lang == "toml":
+            entry["init_options"] = {"schema": {"enabled": False, "catalogs": []}}
+        if lang in LSP_PROXY_LANGS:
+            entry["args"] = [command] + entry.get("args", [])
+            entry["command"] = proxy
+        lsp[lang] = entry
+    # Override/stub vespa_ls so crush does not attempt to launch vespa-language-server.jar
+    lsp["vespa_ls"] = {"command": "true", "filetypes": ["sd", "profile", "yql"]}
+
+    hook_path = install_crush_hook()
+    hooks = {
+        "PreToolUse": [
+            {
+                "matcher": "^(bash|edit|multiedit|write)$",
+                "command": hook_path,
+                "timeout": 15
+            }
+        ]
+    }
+
+    return {"$schema": "https://charm.land/crush.json", "lsp": lsp, "hooks": hooks}
+
+
 def crush_hub_wiring(home: Path, hub_servers: dict):
     """crushrc statements pointing Crush at the shared hub (rules, skills, MCP).
 
@@ -364,6 +890,8 @@ permissions allow bash edit write multiedit view ls grep glob agent fetch downlo
 """
     with open(crush_dir / "crushrc", "w") as f:
         f.write(crushrc_content + crush_hub_wiring(home, hub_servers))
+    with open(crush_dir / "crush.json", "w") as f:
+        json.dump(crush_lsp_config(install_lsp_proxy(home)), f, indent=2)
 
     # 3. Configure Pi
     pi_dir = home / ".pi" / "agent"
@@ -416,7 +944,7 @@ permissions allow bash edit write multiedit view ls grep glob agent fetch downlo
     hermes_policy_block = "".join(hermes_policy_sections())
     default_hermes_config = f"""{hermes_model_block(inference_values)}
 providers:
-{hermes_provider_block("strata", provider, inference_values)}
+{hermes_provider_block(provider, provider, inference_values)}
 {hermes_policy_block.rstrip()}
 """
 
@@ -439,7 +967,7 @@ providers:
                     content = hermes_model_block(inference_values) + "\n" + content
 
                 if "providers:" not in content:
-                    content += f"\nproviders:\n{hermes_provider_block('strata', provider, inference_values)}\n"
+                    content += f"\nproviders:\n{hermes_provider_block(provider, provider, inference_values)}\n"
                 else:
                     for key, src in HERMES_MODEL_FIELDS:
                         indent = "      " if key == "max_tokens" else "    "

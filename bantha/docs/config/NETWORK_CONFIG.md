@@ -29,7 +29,7 @@ default_policy: "DROP"
 services:
   - name: "strata"
     listen_port: 8080
-    upstream: "http://172.17.0.1:8080"
+    upstream: "http://127.0.0.1:8080"   # host view: the gateway is a host process
     allowed_endpoints:
       - "/v1/*"
       - "/health"
@@ -39,6 +39,24 @@ services:
       - "/config"
       - "/mcp"
     block_action: "drop" # 'drop' (silent socket hangup) or 'reject' (403 error)
+  # Declared up-front so switching inference.active never needs a network.yaml edit:
+  # with both services proxied, runner.ts drops direct rules for both original ports, so
+  # the engine you did not select is unreachable from the container.
+  - name: "ollama"
+    listen_port: 11434
+    upstream: "http://127.0.0.1:11434"   # host view: ollama binds loopback unless OLLAMA_HOST says otherwise
+    allowed_endpoints:
+      - "/v1/*"
+      - "/api/chat"
+      - "/api/generate"
+      - "/api/models"
+      - "/health"
+    blocked_endpoints:
+      - "/api/pull"
+      - "/api/delete"
+      - "/api/export"
+      - "/api/load"
+    block_action: "reject"   # 403, so a blocked engine call is visible to the agent
 
 # DNS filtering configuration
 dns:

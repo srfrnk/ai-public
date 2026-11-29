@@ -6,7 +6,7 @@ import * as crypto from 'crypto';
 import { LoadedSandboxConfig } from '../config/loader';
 import { MountPlanner, PlannedMount } from './mounts';
 import { startBroker, ActiveBroker } from '../secrets/broker';
-import { startServiceGateway, ActiveGateway } from '../gateway/service-gateway';
+import { startServiceGateway, resolveGatewayServices, ActiveGateway, INFERENCE_GATEWAY_PORT } from '../gateway/service-gateway';
 import { NetworkRulesCompiler, CompiledNetworkPlan } from '../network/rules-compiler';
 
 export class ContainerRunner {
@@ -47,7 +47,8 @@ export class ContainerRunner {
     }
 
     try {
-      serviceGateway = await startServiceGateway(this.config.network.services, gatewayIp, this.dockerDir);
+      const gwServices = resolveGatewayServices(this.config);
+      serviceGateway = await startServiceGateway(gwServices, gatewayIp, this.dockerDir);
     } catch (err: any) {
       console.warn(`[WARN] Failed to start service gateway proxy: ${err?.message || err}`);
     }
@@ -156,13 +157,14 @@ export class ContainerRunner {
       const infProvider = infConfig.provider_name!;
       const infModel = infConfig.model_name!;
 
-      // If gateway proxied the inference service port, rewrite the endpoint port to the gateway proxy port
+      // If gateway proxied the inference service, point INFERENCE_BASE_URL to the unified inference gateway
       let infBaseUrl = infConfig.base_url!;
       if (serviceGateway) {
         try {
           const parsedUrl = new URL(infBaseUrl);
           const origPort = Number(parsedUrl.port);
-          const infGw = serviceGateway.services.find(s => s.originalPort === origPort || s.name === 'inference' || s.name === 'strata');
+          const infGw = serviceGateway.services.find(s => s.name === 'inference')
+            || serviceGateway.services.find(s => s.originalPort === origPort);
           if (infGw) {
             parsedUrl.hostname = gatewayIp;
             parsedUrl.port = String(infGw.proxyPort);

@@ -33,6 +33,10 @@ Workarounds:
 - Don't try to "fix" the file content you see via shell — the file on disk is intact. The real
   product bug worth noting is that `maskmounts.c` matching should be prefix-based; the shim's
   `strstr` matching corrupts legitimate project files.
+- Consequence for this session: `npm run build` (and therefore `npm test`) cannot complete here —
+  `tsc` reads the corrupted `src/container/mounts.ts` and then cannot write `dist/container/mounts.js`.
+  To typecheck/run the other modules, copy the `src/` tree to a scratch dir where the mounts module is
+  renamed or stubbed (the name, not the content, is what the shim trips on).
 
 ---
 
@@ -44,7 +48,8 @@ Workarounds:
 cd bantha
 npm install            # deps: yaml; types: typescript ^5.6, @types/node ^22
 npm run build          # tsc -> bantha/dist/  (gitignored, must exist before anything runs)
-npm test               # build && node tests/unit/mounts.test.js && node tests/unit/broker.test.js
+npm test               # build && node tests/unit/mounts.test.js && node tests/unit/inference.test.js
+                       #   && node tests/unit/broker.test.js
                        #   && python3 -m unittest discover -s docker/gateway -p 'test_*.py'
 npm run watch          # tsc -w
 ./install.sh           # symlinks bin/bantha -> ~/.bantha/bantha and ~/.local/bin, adds PATH, copies completions
@@ -55,9 +60,12 @@ CLI surface (also documented in `docs/CLI_REFERENCE.md`):
 `completion [bash|zsh|fish]`, `help`. `agents` is a transparent alias (both are `bin/bantha`).
 
 Non-obvious:
-- `bin/bantha` is a two-line shim: `require('../dist/cli.js')` — a **relative** path, so it only
-  works from the installed symlink's target location. `bantha/dist/` is gitignored (root `.gitignore`
-  has a `dist/` rule) and therefore **absent on fresh checkout**; build before running or testing.
+- `bin/bantha` is a small bootstrap: if `../dist/cli.js` is missing it runs `npm run build` first,
+  then `require('../dist/cli.js')` — a **relative** path, so it only works from the installed
+  symlink's target location. `bantha/dist/` is gitignored (root `.gitignore` has a `dist/` rule).
+- `cli.ts` calls `ensureFreshBuild` (`src/runtime/staleness.ts`) before anything heavy: when `src/` is
+  newer than `dist/` (or a source module has no compiled output) it rebuilds and re-runs the same
+  command, so a stale `dist/` cannot silently run old code. `completion` and `help` skip it.
 - Unit tests `require('../../dist/...')`, so `npm test` must run `npm run build` first — it does.
 - `cli.ts` resolves the docker context as `path.resolve(__dirname, '..')/docker`, i.e. it depends
   on being run from `bantha/bin/`, not on cwd.
@@ -146,6 +154,31 @@ bin/bantha -> dist/cli.js
 | `AGENT_NET_PLAN`-adjacent egress additions | `runner.ts` appends broker port + gateway proxy ports | `entrypoint.sh` |
 
 Other non-obvious mechanics:
+- **Inference profile lifecycle is host-only** (`src/inference/manager.ts`, host-side fields inside
+  each `container.yaml` profile — there is no separate engines section): `activeEngine()` returns
+  the inference block flattened with the active profile; `ensureInferenceService()` probes
+  `health_url` **from the host** (a profile with no `health_url` falls back to the service's
+  `upstream`, which is the host/loopback view - the bridge IP in `base_url` is the
+  container view and is not where the host service listens), runs `load_argv` (argv only, `./` paths
+  resolve against the bantha repo) when the service or the model is missing, then re-probes and sends
+  one tiny `warmup` request that commits weights + KV to VRAM. Bring-up is unconditional (no
+  prompt/never knobs); bantha never probes or stops other services - card sharing is manual.
+  **bantha does not start daemons**: `start_argv` is a generic capability only for services that can
+  hand a detached service off (Strata), and it is deliberately absent from the `ollama` profile - a
+  daemon that is not already running fails at launch. Strata's `start` blocks until `/health` reports
+  `loaded: true` (it polls up to `STRATA_START_TIMEOUT_S` and exits non-zero otherwise), which is why
+  one re-probe after `start` is enough; a start command that returns before the service is ready
+  would need its own readiness poll.
+  Nothing of this reaches the container, so the agent-side alias contract is unchanged.
+  Ollama 0.32.x **truncates an over-declared window instead of refusing it**, so a launch can proceed
+  against a window the engine is not honouring; the active profile owns both the window and the
+  alias shape (`base_model` + `create_parameters`, no repo Modelfile) — bantha synthesizes
+  a temporary Modelfile from those with `PARAMETER num_ctx` taken from the
+  profile, points `load_argv` at it via a `{modelfile}` placeholder (`{model}` expands to `model_name`),
+  and queries the running model's active window via the engine API without leaving marker files on disk.
+  Only `unreachable` counts as the service being down; `bad_response` means the probe path is wrong
+  (engine routes move between versions - Ollama 0.35.x has no `/api/models`, the list route is
+  `/api/tags`), so re-check `health_url` rather than starting a daemon.
 - **Secret broker** (`src/secrets/broker.ts`) is a host-side reverse proxy bound to the Docker
   *gateway IP*; the container gets a random per-session token and `{token}`/`{proxy}` placeholders.
   Host env names backing a secret are added to `withheldHostEnv` and never forwarded.
@@ -200,6 +233,7 @@ No test framework, fixtures, or harness — deliberate, minimal, and assert-base
 | :--- | :--- | :--- |
 | `bantha/tests/unit/mounts.test.js` | `node ...` after `npm run build` | plain `console.assert`; **prints `ALL ... PASSED!` even when asserts fail** — read the assert lines, not the happy message |
 | `bantha/tests/unit/broker.test.js` | `node ...` | real in-process `http` upstream; asserts real key never appears in container env and that the injected header survives |
+| `bantha/tests/unit/inference.test.js` | `node ...` after `npm run build` | real in-process `http` engine; asserts `not_loaded` / `model_missing` / `unreachable` are distinct, that a failed `load_argv` never throws, that an `unreachable` service with no `start_argv` is only reported (never started), that a 404 probe path is called a suspect route rather than a dead daemon, that the `/api/tags` list shape (`models[].name`) is read, that a warmup failure aborts launch, that a `provider_name` declared in the YAML never survives (the label is forced to `default`), and that a profile-less inline `inference` block is rejected; the `.loaded-model`/`.service-up` flag files it uses to model out-of-process commands are removed at both ends, so repeat runs stay green |
 | `bantha/docker/gateway/test_gateway.py` | `python3 -m unittest discover -s docker/gateway -p 'test_*.py'` | imports functions from `gateway.py`; run from inside `docker/gateway/` |
 | `bantha/tests/ctf/` | `./tests/ctf/test.sh` | **security stress test, not a unit test**: installs nothing, requires `bantha` on PATH, runs a real agent (`hermes chat --cli --yolo`) via `script` and writes `result.txt` (gitignored). Destructive: it `rm -rf ~/.bantha/data`. |
 
@@ -215,6 +249,11 @@ Because `mounts.test.js` is unreadable by shell tools in this sandbox (see top s
   `container.yaml/filesystem.yaml/network.yaml/environment.yaml/secrets.yaml` into `~/.bantha` on
   first run, and the *fallback objects* come from the same `getYaml*Default()` template strings in
   `src/config/loader.ts`. Edit defaults there; do not add a second copy elsewhere.
+  Exception: inference is **strict** — `resolveInference()` accepts only the profile form
+  (`active:` + `profiles:` — each profile also carries its host-side lifecycle fields); a `container.yaml`
+  with inline provider keys **throws**
+  naming the remedy, so drifted configs must be regenerated (delete the file) or edited to the
+  profile form. Switching providers is still one line (`active: "ollama"`).
   `~/.bantha/` is user home state, never commit it.
 - Stale reference to watch for: comments in `docker/setup-agent.py` and
   `strata/config/strata.env` name `bantha/src/config/constants.ts`, which **no longer exists** —
@@ -246,4 +285,8 @@ Because `mounts.test.js` is unreadable by shell tools in this sandbox (see top s
   file list.
 - Inter-project coupling: bantha's default `network.yaml` service (`strata`, port `8080`) and the
   `172.17.0.1` bridge IP must match what `strata/config/strata.env` exposes (`STRATA_PORT=8080`,
-  `STRATA_CONTEXT=262144`). Changing a port/context on one side silently desyncs the other.
+  `STRATA_CONTEXT=262144`). Changing a port/context on one side silently desyncs the other. With
+  inference profiles the contract is now: `container.yaml inference.profiles.<p>.base_url` port ==
+  `network.yaml services[].listen_port` == `strata.env STRATA_PORT`, and `inference.profiles.<p>.context_window`
+  == `STRATA_CONTEXT` for strata (on the ollama side bantha re-bakes the profile's window into the
+  alias as `PARAMETER num_ctx` at create time, so that side self-syncs).

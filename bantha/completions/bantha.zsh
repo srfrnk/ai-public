@@ -3,6 +3,8 @@
 _bantha() {
     local -a commands
     commands=(
+        '-y:Skip the pre-launch approval prompt (put it before the tusken)'
+        '--yes:Skip the pre-launch approval prompt (put it before the tusken)'
         'pi:Launch Pi coding assistant (tusken)'
         'goose:Launch Goose developer agent (tusken)'
         'crush:Launch Crush CLI agent (tusken)'

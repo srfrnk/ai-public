@@ -12,7 +12,7 @@ _bantha_completions() {
         cword=$COMP_CWORD
     fi
 
-    local commands="pi goose crush hermes tuskens build status completion help"
+    local commands="-y --yes pi goose crush hermes tuskens build status completion help"
 
     if [ "$cword" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$commands" -- "$cur") )

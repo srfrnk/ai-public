@@ -3,6 +3,8 @@
 complete -c bantha -f
 complete -c agents -f
 
+complete -c bantha -n "__fish_use_subcommand" -o y -d "Skip the pre-launch approval prompt"
+complete -c bantha -n "__fish_use_subcommand" -o yes -d "Skip the pre-launch approval prompt"
 complete -c bantha -n "__fish_use_subcommand" -a "pi" -d "Launch Pi coding assistant (tusken)"
 complete -c bantha -n "__fish_use_subcommand" -a "goose" -d "Launch Goose developer agent (tusken)"
 complete -c bantha -n "__fish_use_subcommand" -a "crush" -d "Launch Crush CLI agent (tusken)"

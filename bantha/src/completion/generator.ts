@@ -14,7 +14,7 @@ _bantha_completions() {
         cword=\$COMP_CWORD
     fi
 
-    local commands="pi goose crush hermes tuskens build status completion help"
+    local commands="-y --yes pi goose crush hermes tuskens build status completion help"
 
     if [ "$cword" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -48,6 +48,8 @@ complete -F _bantha_completions agents 2>/dev/null || true
 _bantha() {
     local -a commands
     commands=(
+        '-y:Skip the pre-launch approval prompt (put it before the tusken)'
+        '--yes:Skip the pre-launch approval prompt (put it before the tusken)'
         'pi:Launch Pi coding assistant (tusken)'
         'goose:Launch Goose developer agent (tusken)'
         'crush:Launch Crush CLI agent (tusken)'
@@ -91,6 +93,8 @@ compdef _bantha agents 2>/dev/null || true
 complete -c bantha -f
 complete -c agents -f
 
+complete -c bantha -n "__fish_use_subcommand" -o y -d "Skip the pre-launch approval prompt"
+complete -c bantha -n "__fish_use_subcommand" -o yes -d "Skip the pre-launch approval prompt"
 complete -c bantha -n "__fish_use_subcommand" -a "pi" -d "Launch Pi coding assistant (tusken)"
 complete -c bantha -n "__fish_use_subcommand" -a "goose" -d "Launch Goose developer agent (tusken)"
 complete -c bantha -n "__fish_use_subcommand" -a "crush" -d "Launch Crush CLI agent (tusken)"

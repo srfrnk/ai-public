@@ -104,7 +104,6 @@ def redact_json_response(data, redact_keys, replacement):
 
 def make_handler(service_cfg):
     upstream_url = service_cfg["upstream"].rstrip("/")
-    alt_base = (service_cfg.get("alt_upstream") or "").rstrip("/")
     allowed_endpoints = service_cfg.get("allowed_endpoints")
     blocked_endpoints = service_cfg.get("blocked_endpoints", [])
     block_action = service_cfg.get("block_action", "drop").lower()
@@ -190,21 +189,21 @@ def make_handler(service_cfg):
             headers.pop("Host", None)
             headers["Host"] = urlsplit(upstream_url).netloc
 
+            # If service declares a default reasoning_effort, inject it into chat completion requests if not already set
+            reasoning_effort = service_cfg.get("reasoning_effort")
+            if reasoning_effort and method == "POST" and ("/chat/completions" in path_only or path_only.endswith("/completions")):
+                try:
+                    payload = json.loads(body.decode("utf-8"))
+                    if isinstance(payload, dict) and "reasoning_effort" not in payload:
+                        payload["reasoning_effort"] = reasoning_effort
+                        body = json.dumps(payload).encode("utf-8")
+                        headers["Content-Length"] = str(len(body))
+                except Exception:
+                    pass
+
             def open_upstream(url):
                 req = urllib.request.Request(url, data=body if body else None, headers=headers, method=method)
-                try:
-                    return urllib.request.urlopen(req, timeout=300)
-                except urllib.error.URLError as err:
-                    # If the configured upstream base has an alternate base
-                    # (alt_upstream, emitted by the service gateway from its
-                    # constants), retry the same path there on connection errors.
-                    if alt_base and url.startswith(upstream_url):
-                        alt_url = alt_base + url[len(upstream_url):]
-                        alt_headers = dict(headers)
-                        alt_headers["Host"] = urlsplit(alt_url).netloc
-                        alt_req = urllib.request.Request(alt_url, data=body if body else None, headers=alt_headers, method=method)
-                        return urllib.request.urlopen(alt_req, timeout=300)
-                    raise
+                return urllib.request.urlopen(req, timeout=300)
 
             try:
                 with open_upstream(target_url) as upstream_resp:

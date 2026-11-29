@@ -1,2 +1,11 @@
 #!/usr/bin/env node
+const bootfs = require('fs'), bootpath = require('path'), bootcp = require('child_process');
+const bootRepo = bootpath.resolve(__dirname, '..');
+if (!bootfs.existsSync(bootpath.join(bootRepo, 'dist', 'cli.js'))) {
+  const boot = bootcp.spawnSync('npm', ['run', 'build'], { cwd: bootRepo, stdio: 'inherit' });
+  if ((boot.exitCode ?? boot.status) !== 0) {
+    console.error('bantha: no build output and the rebuild failed; run npm run build to see the errors.');
+    process.exit(2);
+  }
+}
 require('../dist/cli.js');

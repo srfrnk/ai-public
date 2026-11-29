@@ -1,14 +1,23 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
-import * as http from 'http';
 import { ConfigLoader } from './config/loader';
 import { ContainerBuilder } from './container/builder';
 import { ContainerRunner } from './container/runner';
 import { CompletionGenerator } from './completion/generator';
+import { ensureFreshBuild } from './runtime/staleness';
 
 import * as readline from 'readline';
 import { activeSecretRules } from './secrets/broker';
+import { resolveGatewayServices } from './gateway/service-gateway';
+import { ensureInferenceService, activeEngine, InferenceProbe, InferenceVerifier } from './inference/manager';
+
+/** Read-only probe of the active profile: used by `status` and `inspect`, never starts anything. */
+async function probeInference(config: any, sourceRepoDir: string): Promise<InferenceProbe | undefined> {
+  const active = activeEngine(config);
+  if (!active || !active.health_url) return undefined;
+  return await new InferenceVerifier(active, sourceRepoDir).probe();
+}
 
 function askApproval(skipPrompt: boolean): Promise<boolean> {
   return new Promise((resolve) => {
@@ -28,55 +37,14 @@ function askApproval(skipPrompt: boolean): Promise<boolean> {
   });
 }
 
-function checkInferenceHealth(config: any): Promise<{ running: boolean; model?: string; error?: string; endpoint?: string }> {
-  return new Promise((resolve) => {
-    const infConfig = config.container?.inference || {};
-    const baseUrl = infConfig.base_url;
-    if (!baseUrl) {
-      resolve({ running: false, error: 'base_url not configured in container.yaml' });
-      return;
-    }
-    const bridgeIp = config.network?.bridge_ip;
-    let healthUrl: string;
-    try {
-      const parsed = new URL(baseUrl);
-      // Only health-check local loopback/bridge endpoints (remote cloud endpoints like api.anthropic.com don't have /health)
-      const isLocal = parsed.hostname === 'localhost' || parsed.hostname.startsWith('127.') || (bridgeIp && parsed.hostname === bridgeIp);
-      if (!isLocal) {
-        resolve({ running: true, endpoint: baseUrl });
-        return;
-      }
-      healthUrl = `${parsed.protocol}//${parsed.host}/health`;
-    } catch {
-      resolve({ running: true, endpoint: baseUrl });
-      return;
-    }
-
-    const req = http.get(healthUrl, { timeout: 1500 }, (res) => {
-      let data = '';
-      res.on('data', (chunk) => (data += chunk));
-      res.on('end', () => {
-        try {
-          const json = JSON.parse(data);
-          if (json.status === 'ok') {
-            resolve({ running: true, model: json.model, endpoint: healthUrl });
-            return;
-          }
-        } catch {}
-        resolve({ running: res.statusCode === 200, endpoint: healthUrl });
-      });
-    });
-
-    req.on('error', (err) => resolve({ running: false, error: err.message, endpoint: healthUrl }));
-    req.on('timeout', () => {
-      req.destroy();
-      resolve({ running: false, error: 'Connection timed out', endpoint: healthUrl });
-    });
-  });
-}
-
 async function main() {
   const args = process.argv.slice(2);
+  // Leading runner flags stay in front of the tusken name; everything after it belongs to the agent.
+  let skipPrompt = false;
+  while (args.length && (args[0] === '-y' || args[0] === '--yes')) {
+    args.shift();
+    skipPrompt = true;
+  }
   const command = args[0];
 
   // Resolve directories
@@ -107,13 +75,18 @@ async function main() {
     process.exit(0);
   }
 
+  // dist/ is a build artifact: rebuild it when it is behind src/, then re-run the same command
+  // so nothing below (or in the container) ever runs stale code.
+  const fresh = ensureFreshBuild(__dirname, process.argv.slice(2), process.argv[1]);
+  if (fresh.rebuilt) process.exit(fresh.exitCode ?? 1);
+
   // Load configuration
   const loader = new ConfigLoader(sandboxDir, sourceRepoDir);
   const config = loader.loadAll();
 
   // Handle status
   if (command === 'status') {
-    const infInfo = await checkInferenceHealth(config);
+    const infInfo = await probeInference(config, sourceRepoDir);
     printStatus(config, infInfo);
     process.exit(0);
   }
@@ -121,7 +94,7 @@ async function main() {
   // Handle inspect / dry-run
   if (command === 'inspect') {
     const currentWorkdir = process.cwd();
-    printExposureSummary(currentWorkdir, config);
+    printExposureSummary(currentWorkdir, config, await probeInference(config, sourceRepoDir));
     process.exit(0);
   }
 
@@ -152,11 +125,17 @@ async function main() {
   // Ensure image exists automatically
   builder.ensureImage(false);
 
-  // Check inference health before starting agent
-  const infInfo = await checkInferenceHealth(config);
-  if (!infInfo.running) {
-    console.warn(`[WARN] Configured local inference service is NOT reachable at ${infInfo.endpoint || config.container.inference?.base_url}.`);
+  // Ensure the configured inference engine is actually serving the configured model before
+  // anything is approved or launched: a dead endpoint would otherwise silently launch an agent
+  // that can answer nothing.
+  let inferenceWarnings: string[] = [];
+  try {
+    inferenceWarnings = await ensureInferenceService(config, sourceRepoDir);
+  } catch (err: any) {
+    console.error(`\n[INFERENCE ERROR] ${err?.message || err}`);
+    process.exit(1);
   }
+  for (const warning of inferenceWarnings) console.warn(`[WARN] ${warning}`);
 
   // Run the agent inside the sandbox
   const runner = new ContainerRunner(config, dockerContextDir);
@@ -164,11 +143,10 @@ async function main() {
   const currentWorkdir = process.cwd();
 
   // Print exposure summary banner before launching
-  printExposureSummary(currentWorkdir, config);
+  printExposureSummary(currentWorkdir, config, await probeInference(config, sourceRepoDir));
 
   // Require user approval before starting agent container
-  // Everything after tusken name belongs to the agent
-  await askApproval(false);
+  await askApproval(skipPrompt);
 
   try {
     const exitCode = await runner.run(command, agentArgs, currentWorkdir);
@@ -189,12 +167,20 @@ isolated, hermetic environment.
 
 USAGE:
   bantha <tusken> [args...]       Launch a tusken (hermes, goose, pi, crush) inside the sandbox
+  bantha -y|--yes <tusken> [...]  Skip the pre-launch approval prompt (flags precede the tusken)
   bantha inspect                 Display the exact resource exposure summary for the current directory
   bantha tuskens                 List available tuskens and their status
   bantha build [--force]         Build or force-rebuild the sandbox Docker image
   bantha status                  Display active configurations and isolation policies
   bantha completion [shell]      Output shell auto-completion script (bash, zsh, fish)
   bantha help                    Show this help message
+
+INFERENCE:
+  The active profile (container.yaml: inference.active) is verified before launch and whatever is
+  missing is brought up unconditionally: the model is loaded if absent, a down service is started
+  only if it can detach itself, and a warmup proves it fits. A daemon (Ollama) is assumed already
+  running, else the failure names the command to run. There are no opt-out knobs; switching
+  provider = changing that one line. See docs/PROVIDERS.md.
 
 TUSKENS (AGENTS):
   hermes     Hermes autonomous agent (memory, skills, reasoning)
@@ -230,7 +216,7 @@ Example: bantha hermes chat -q "Hello"
 `);
 }
 
-function printExposureSummary(workdir: string, config: any) {
+function printExposureSummary(workdir: string, config: any, infState?: InferenceProbe) {
   const allowedEnv: string[] = [];
   let blockedEnvCount = 0;
   const brokered = activeSecretRules(config.secrets);
@@ -287,7 +273,7 @@ function printExposureSummary(workdir: string, config: any) {
   console.log(`  │   └─ Shared Hub:    ~/.bantha/data/shared -> ~/.shared (rw)`);
 
   // Proxied Gateway Services
-  const services = config.network.services || [];
+  const services = resolveGatewayServices(config);
   console.log(`  ├─ Proxied Gateway Services (${services.length}):`);
   if (services.length > 0) {
     services.forEach((s: any, idx: number) => {
@@ -313,10 +299,14 @@ function printExposureSummary(workdir: string, config: any) {
   const infEndpoint = inf.base_url;
   const infCtx = inf.context_window;
   console.log(`  ├─ Inference Service Exposure (Anonymized to Agent):`);
+  console.log(`  │   ├─ Active Profile:   ${inf.active || 'inline'}`);
   console.log(`  │   ├─ Exposed Provider: ${infProvider}`);
   console.log(`  │   ├─ Exposed Model:    ${infModel}`);
   console.log(`  │   ├─ Target Endpoint:  ${infEndpoint}`);
   console.log(`  │   └─ Context Window:   ${infCtx}`);
+  if (infState) {
+    console.log(`  ├─ Inference Service State (host, verified): ${infState.serving ? 'SERVING' : infState.reason.toUpperCase()} at ${infState.checkedUrl}`);
+  }
 
   // Brokered secrets (real keys stay on the host)
   console.log(`  ├─ Brokered Secrets (${brokered.length}, real keys never enter the container):`);
@@ -384,10 +374,11 @@ function printExposureSummary(workdir: string, config: any) {
   console.log();
 }
 
-function printStatus(config: any, infInfo?: { running: boolean; model?: string; error?: string; endpoint?: string }) {
+function printStatus(config: any, infInfo?: InferenceProbe) {
   console.log(`=== BANTHA SANDBOX STATUS ===`);
   console.log(`Config Directory:    ${config.configDir}`);
   console.log(`Container Image:     ${config.container.image}`);
+  console.log(`Active Inference:    ${config.container.inference?.active || 'inline'} (${config.container.inference?.context_window} ctx)`);
   console.log(`Available Tuskens:   hermes, goose, pi, crush`);
   console.log(`Memory Limit:        ${config.container.runtime.memory_limit}`);
   console.log(`CPU Limit:           ${config.container.runtime.cpu_limit}`);
@@ -396,11 +387,13 @@ function printStatus(config: any, infInfo?: { running: boolean; model?: string; 
   console.log(`DNS Filtering:       ${config.network.dns?.enabled ? 'ACTIVE' : 'DISABLED'}`);
 
   if (infInfo) {
-    if (infInfo.running) {
-      console.log(`Inference Service:   RUNNING (Model: ${infInfo.model || 'loaded'}) at ${infInfo.endpoint || config.container.inference?.base_url}`);
+    if (infInfo.serving) {
+      console.log(`Inference Service:   SERVING (${infInfo.detail || 'model resident'}) at ${infInfo.checkedUrl}`);
     } else {
-      console.log(`Inference Service:   NOT REACHABLE (${infInfo.error || 'stopped'}) at ${infInfo.endpoint || config.container.inference?.base_url}`);
+      console.log(`Inference Service:   ${infInfo.reason.toUpperCase()} (${infInfo.detail || 'not reachable'}) at ${infInfo.checkedUrl} - launch will start it`);
     }
+  } else {
+    console.log(`Inference Service:   UNVERIFIED (the active profile declares no health_url to verify)`);
   }
   console.log(`\nProtected Directories (Never mounted):`);
   for (const dir of config.validator.getProtectedDirectories().slice(0, 5)) {
