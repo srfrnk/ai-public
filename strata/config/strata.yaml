@@ -1,0 +1,60 @@
+# Strata inference configuration — SINGLE SOURCE OF TRUTH.
+# strata_cli.py reads these as its defaults (overridable per-run via the
+# environment using STRATA_*); the Makefile delegates to the CLI so nothing
+# drifts here.
+# Keep engine-side values (port, context) in sync with bantha's container.yaml
+# and network.yaml.
+
+active_model: coder-iq1_m
+
+service:
+  host: 127.0.0.1
+  port: 8080
+  api_key: none
+  # First loads are minutes, not seconds (experts stream into RAM at single-digit GiB/s).
+  start_timeout_s: 900
+  # Grace period for docker stop/--stop-timeout (single place; both call sites read it).
+  stop_grace_s: 60
+
+docker:
+  container_name: strata
+  image_name: strata
+  # Named volume hosting the run configs (mounted at /data in every helper call).
+  data_volume: strata-data
+  # CUDA arch fallback when nvidia-smi can't report compute capability.
+  cuda_arch_fallback: "86"
+  # Docker security opt (shared policy with bantha's container-runtime defaults).
+  security_opt: no-new-privileges:true
+  # Docker capability/policy flags for the data container.
+  cap_drop: ALL
+  pids_limit: 1024
+  memlock: memlock=-1
+
+models:
+  coder-iq1_m:
+    model: qwen3.8-flash-next-coder-iq1_m
+    run_config_basename: strata-coder-iq1_m.json
+    # Engine build identity passed into the container.
+    family: coder
+    quant: IQ1_M
+    kv: int8
+    vision: "yes"
+    # Engine context window (agent-side window must match). 256K int8 KV adds ~3.5 GB
+    # on top of the 23.4 GiB expert arena, which is why ram_keep_gib stays at 10.
+    context: 262144
+    # Engine parallel slots; 3 x 256K int8 KV slots total ~10 GB and fit in 64 GB host RAM.
+    parallel: 3
+    ram_keep_gib: 10
+    vram_reserve_mib: 2048
+    # Sampling defaults baked into the run config; engine falls back to greedy
+    # temp=0 otherwise, which loops on an IQ1_M quant.
+    sampling:
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 20
+      presence_penalty: 0.1
+    # Thinking budget: caps the <think> block so it terminates instead of streaming
+    # until max_tokens.
+    reasoning:
+      budget_tokens: 4096
+      effort: medium

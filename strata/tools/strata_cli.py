@@ -11,102 +11,106 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+import yaml
 
 STRATA_DIR = Path("/mnt/data/code/Strata")
 
-# Defaults come from ONE place: config/strata.env (same directory layout as
+# Defaults come from ONE place: config/strata.yaml (same directory layout as
 # this file). Override any key per run via the environment (STRATA_*). Do not
 # re-declare literal defaults in code — KeyError is loud on a missing key,
 # which is how a drifted config file should surface.
-def _load_env_defaults():
-    env_path = Path(__file__).resolve().parent.parent / "config" / "strata.env"
-    vals = {}
-    for line in env_path.read_text().splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        key, sep, value = line.partition("=")
-        if sep:
-            vals[key.strip()] = value.strip()
-    return vals
+def _load_yaml_config():
+    cfg_path = Path(__file__).resolve().parent.parent / "config" / "strata.yaml"
+    with cfg_path.open("r", encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected mapping in {cfg_path}")
+    return data
 
-_ENV_DEFAULTS = _load_env_defaults()
 
-def _default(key):
-    return _ENV_DEFAULTS[key]
-
-# Container/image identity, run-config volume basename, docker stop grace, and the
-# Container/image identity, run-config volume basename, docker stop grace, and
-# the CUDA arch fallback also live in config/strata.env (same single source
-# as the tuning knobs below); the Makefile delegates to the CLI.
-CONTAINER_NAME = os.environ.get("STRATA_CONTAINER_NAME", _default("STRATA_CONTAINER_NAME"))
-IMAGE_NAME = os.environ.get("STRATA_IMAGE_NAME", _default("STRATA_IMAGE_NAME"))
-STOP_GRACE_S = int(os.environ.get("STRATA_STOP_GRACE_S", _default("STRATA_STOP_GRACE_S")))
-CUDA_ARCH_FALLBACK = os.environ.get("STRATA_CUDA_ARCH_FALLBACK", _default("STRATA_CUDA_ARCH_FALLBACK"))
-RUN_CONFIG_BASENAME = _default("STRATA_RUN_CONFIG_BASENAME")
-
-DEFAULT_HOST = os.environ.get("STRATA_HOST", _default("STRATA_HOST"))
-DEFAULT_PORT = int(os.environ.get("STRATA_PORT", _default("STRATA_PORT")))
-DEFAULT_BASE_URL = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}/v1"
-VRAM_RESERVE_MIB = int(os.environ.get("STRATA_VRAM_RESERVE_MIB", _default("STRATA_VRAM_RESERVE_MIB")))
-RAM_KEEP_GIB = int(os.environ.get("STRATA_RAM_KEEP_GIB", _default("STRATA_RAM_KEEP_GIB")))
-# 3 concurrent sessions by default; 3 x 256K int8 KV slots total ~10 GB which fits
-# alongside the pinned experts in 64 GB host RAM at RAM_KEEP_GIB=10.
-PARALLEL_SLOTS = int(os.environ.get("STRATA_PARALLEL", _default("STRATA_PARALLEL")))
-# Context window handed to the engine as `-e CONTEXT=`; override with STRATA_CONTEXT.
-CONTEXT_SIZE = int(os.environ.get("STRATA_CONTEXT", _default("STRATA_CONTEXT")))
-SECURITY_OPT = os.environ.get("STRATA_SECURITY_OPT", _default("STRATA_SECURITY_OPT"))
-# Docker capability/policy flags for the data container (env file: STRATA_CAP_DROP /
-# STRATA_PIDS_LIMIT / STRATA_MEMLIMIT).
-CAP_DROP = os.environ.get("STRATA_CAP_DROP", _default("STRATA_CAP_DROP"))
-PIDS_LIMIT = int(os.environ.get("STRATA_PIDS_LIMIT", _default("STRATA_PIDS_LIMIT")))
-MEMLIMIT = os.environ.get("STRATA_MEMLIMIT", _default("STRATA_MEMLIMIT"))
-# Named volume hosting the run configs (mounted at /data in every helper call).
-DATA_VOLUME = os.environ.get("STRATA_DATA_VOLUME", _default("STRATA_DATA_VOLUME"))
-# Engine build identity passed to the container (env file: STRATA_FAMILY /
-# STRATA_MODEL_QUANT / STRATA_KV / STRATA_VISION).
-ENGINE_FAMILY = os.environ.get("STRATA_FAMILY", _default("STRATA_FAMILY"))
-ENGINE_QUANT = os.environ.get("STRATA_MODEL_QUANT", _default("STRATA_MODEL_QUANT"))
-ENGINE_KV = os.environ.get("STRATA_KV", _default("STRATA_KV"))
-ENGINE_VISION = os.environ.get("STRATA_VISION", _default("STRATA_VISION"))
-# Safe RAM engine args:
-#   --resident-experts: only keep in RAM the experts that the GPU VRAM cache does not hold (~11 GiB saved vs full 23.4 GiB arena)
-#   --ram-keep-gib: leave at least N GiB of host RAM free
-#   --kv-grow: allocate KV memory dynamically as conversations grow
-SAFE_RAM_STRATA_SET = f"resident-experts=on ram-keep-gib={RAM_KEEP_GIB} kv-grow=on vram-reserve-mib={VRAM_RESERVE_MIB}"
-CONFIG_IN_VOLUME = f"/data/config/{RUN_CONFIG_BASENAME}"
-CONFIG_INSTALL_IN_VOLUME = f"/data/install/{RUN_CONFIG_BASENAME}"
-CONFIG_LAUNCH_IN_VOLUME = "/data/state/strata/launch/docker.json"
-CONFIG_CANDIDATES_IN_VOLUME = [
-    CONFIG_IN_VOLUME,
-    CONFIG_INSTALL_IN_VOLUME,
-    CONFIG_LAUNCH_IN_VOLUME,
-]
-RUN_DEFAULTS_IN_VOLUME = "/data/config/strata/run-defaults.json"
-# Engine defaults to greedy decoding (temp=0) when the run config says nothing about sampling;
-# on an IQ1_M quant that collapses into repetition loops inside <think>. Bake explicit
-# defaults into the run config's top-level "sampling" block (read by serve/server.py's
-# sampling_defaults_from_config) the same way the VRAM reservation is baked.
-# Sampling defaults baked into the run config (the engine falls back to greedy
-# temp=0 otherwise). Values live in config/strata.env; override per run via
-# the environment (STRATA_SAMPLING_*). Types matter: temperature/top_p/presence
-# penalty stay floats, top_k stays int (the patch script embeds repr()).
-SAMPLING_DEFAULTS = {
-    "temperature": float(os.environ.get("STRATA_SAMPLING_TEMPERATURE", _default("STRATA_SAMPLING_TEMPERATURE"))),
-    "top_p": float(os.environ.get("STRATA_SAMPLING_TOP_P", _default("STRATA_SAMPLING_TOP_P"))),
-    "top_k": int(os.environ.get("STRATA_SAMPLING_TOP_K", _default("STRATA_SAMPLING_TOP_K"))),
-    "presence_penalty": float(os.environ.get("STRATA_SAMPLING_PRESENCE_PENALTY", _default("STRATA_SAMPLING_PRESENCE_PENALTY"))),
-}
+_YAML_CONFIG = _load_yaml_config()
 LEGACY_BAD_SAMPLING_ARGS = ["--temp", "--top-p", "--top-k", "--presence-penalty"]
-# Thinking budget: caps the <think> block so it terminates instead of streaming
-# until max_tokens. Values live in config/strata.env (STRATA_REASONING_*).
-REASONING_KEYS = {
-    "reasoning_budget_tokens": int(os.environ.get("STRATA_REASONING_BUDGET_TOKENS", _default("STRATA_REASONING_BUDGET_TOKENS"))),
-    "reasoning_effort": os.environ.get("STRATA_REASONING_EFFORT", _default("STRATA_REASONING_EFFORT")),
-}
-# First loads are minutes, not seconds (experts stream into RAM at single-digit
-# GiB/s); keep this generous. Per-run numbers are measured at runtime in start().
-START_TIMEOUT_S = int(os.environ.get("STRATA_START_TIMEOUT_S", _default("STRATA_START_TIMEOUT_S")))
+RUN_DEFAULTS_IN_VOLUME = "/data/config/strata/run-defaults.json"
+CONFIG_LAUNCH_IN_VOLUME = "/data/state/strata/launch/docker.json"
+
+
+def configure_runtime(model_name=None):
+    """Populate module-level runtime constants from strata.yaml + env overrides."""
+    global ACTIVE_MODEL_PROFILE, ACTIVE_MODEL_ID
+    global CONTAINER_NAME, IMAGE_NAME, STOP_GRACE_S, CUDA_ARCH_FALLBACK, RUN_CONFIG_BASENAME
+    global DEFAULT_HOST, DEFAULT_PORT, DEFAULT_BASE_URL
+    global VRAM_RESERVE_MIB, RAM_KEEP_GIB, PARALLEL_SLOTS, CONTEXT_SIZE
+    global SECURITY_OPT, CAP_DROP, PIDS_LIMIT, MEMLIMIT, DATA_VOLUME
+    global ENGINE_FAMILY, ENGINE_QUANT, ENGINE_KV, ENGINE_VISION
+    global SAFE_RAM_STRATA_SET, CONFIG_IN_VOLUME, CONFIG_INSTALL_IN_VOLUME, CONFIG_CANDIDATES_IN_VOLUME
+    global SAMPLING_DEFAULTS, REASONING_KEYS, START_TIMEOUT_S
+
+    cfg = _YAML_CONFIG
+    service = cfg["service"]
+    docker_cfg = cfg["docker"]
+    models = cfg["models"]
+
+    profile_name = model_name or os.environ.get("STRATA_MODEL_PROFILE") or cfg["active_model"]
+    if profile_name not in models:
+        available = ", ".join(sorted(models.keys()))
+        raise KeyError(f"Unknown model profile '{profile_name}'. Available: {available}")
+
+    model_cfg = models[profile_name]
+    sampling_cfg = model_cfg["sampling"]
+    reasoning_cfg = model_cfg["reasoning"]
+
+    ACTIVE_MODEL_PROFILE = profile_name
+    ACTIVE_MODEL_ID = os.environ.get("STRATA_MODEL", str(model_cfg["model"]))
+
+    CONTAINER_NAME = os.environ.get("STRATA_CONTAINER_NAME", str(docker_cfg["container_name"]))
+    IMAGE_NAME = os.environ.get("STRATA_IMAGE_NAME", str(docker_cfg["image_name"]))
+    STOP_GRACE_S = int(os.environ.get("STRATA_STOP_GRACE_S", service["stop_grace_s"]))
+    CUDA_ARCH_FALLBACK = os.environ.get("STRATA_CUDA_ARCH_FALLBACK", str(docker_cfg["cuda_arch_fallback"]))
+    RUN_CONFIG_BASENAME = os.environ.get("STRATA_RUN_CONFIG_BASENAME", str(model_cfg["run_config_basename"]))
+
+    DEFAULT_HOST = os.environ.get("STRATA_HOST", str(service["host"]))
+    DEFAULT_PORT = int(os.environ.get("STRATA_PORT", service["port"]))
+    DEFAULT_BASE_URL = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}/v1"
+
+    VRAM_RESERVE_MIB = int(os.environ.get("STRATA_VRAM_RESERVE_MIB", model_cfg["vram_reserve_mib"]))
+    RAM_KEEP_GIB = int(os.environ.get("STRATA_RAM_KEEP_GIB", model_cfg["ram_keep_gib"]))
+    PARALLEL_SLOTS = int(os.environ.get("STRATA_PARALLEL", model_cfg["parallel"]))
+    CONTEXT_SIZE = int(os.environ.get("STRATA_CONTEXT", model_cfg["context"]))
+
+    SECURITY_OPT = os.environ.get("STRATA_SECURITY_OPT", str(docker_cfg["security_opt"]))
+    CAP_DROP = os.environ.get("STRATA_CAP_DROP", str(docker_cfg["cap_drop"]))
+    PIDS_LIMIT = int(os.environ.get("STRATA_PIDS_LIMIT", docker_cfg["pids_limit"]))
+    MEMLIMIT = os.environ.get("STRATA_MEMLIMIT", str(docker_cfg["memlock"]))
+    DATA_VOLUME = os.environ.get("STRATA_DATA_VOLUME", str(docker_cfg["data_volume"]))
+
+    ENGINE_FAMILY = os.environ.get("STRATA_FAMILY", str(model_cfg["family"]))
+    ENGINE_QUANT = os.environ.get("STRATA_MODEL_QUANT", str(model_cfg["quant"]))
+    ENGINE_KV = os.environ.get("STRATA_KV", str(model_cfg["kv"]))
+    ENGINE_VISION = os.environ.get("STRATA_VISION", str(model_cfg["vision"]))
+
+    SAFE_RAM_STRATA_SET = f"resident-experts=on ram-keep-gib={RAM_KEEP_GIB} kv-grow=on vram-reserve-mib={VRAM_RESERVE_MIB}"
+    CONFIG_IN_VOLUME = f"/data/config/{RUN_CONFIG_BASENAME}"
+    CONFIG_INSTALL_IN_VOLUME = f"/data/install/{RUN_CONFIG_BASENAME}"
+    CONFIG_CANDIDATES_IN_VOLUME = [
+        CONFIG_IN_VOLUME,
+        CONFIG_INSTALL_IN_VOLUME,
+        CONFIG_LAUNCH_IN_VOLUME,
+    ]
+
+    SAMPLING_DEFAULTS = {
+        "temperature": float(os.environ.get("STRATA_SAMPLING_TEMPERATURE", sampling_cfg["temperature"])),
+        "top_p": float(os.environ.get("STRATA_SAMPLING_TOP_P", sampling_cfg["top_p"])),
+        "top_k": int(os.environ.get("STRATA_SAMPLING_TOP_K", sampling_cfg["top_k"])),
+        "presence_penalty": float(os.environ.get("STRATA_SAMPLING_PRESENCE_PENALTY", sampling_cfg["presence_penalty"])),
+    }
+    REASONING_KEYS = {
+        "reasoning_budget_tokens": int(os.environ.get("STRATA_REASONING_BUDGET_TOKENS", reasoning_cfg["budget_tokens"])),
+        "reasoning_effort": os.environ.get("STRATA_REASONING_EFFORT", str(reasoning_cfg["effort"])),
+    }
+    START_TIMEOUT_S = int(os.environ.get("STRATA_START_TIMEOUT_S", service["start_timeout_s"]))
+
+
+configure_runtime()
 
 
 def load_stats(elapsed_s):
@@ -529,7 +533,7 @@ def is_service_ready(timeout_s=3):
             if resp.status == 200:
                 hdata = json.loads(resp.read().decode())
                 if isinstance(hdata, dict) and hdata.get("loaded") is True:
-                    model_id = hdata.get("model") or _default("STRATA_MODEL")
+                    model_id = hdata.get("model") or ACTIVE_MODEL_ID
                     return True, {"data": [{"id": model_id}]}
     except Exception:
         pass
@@ -866,6 +870,16 @@ def get_engine_version():
         return "strata (container image not built)"
 
 
+def cmd_models(_args):
+    """List configured model profiles from config/strata.yaml."""
+    active = _YAML_CONFIG["active_model"]
+    models = _YAML_CONFIG["models"]
+    for name, m in models.items():
+        marker = "*" if name == active else " "
+        print(f"{marker} {name:16s} {m['model']} (quant={m['quant']}, ctx={m['context']})")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Strata Global Service Controller",
@@ -886,6 +900,9 @@ Examples:
     )
     parser.add_argument(
         "-V", "--version", action="store_true", help="Show Strata engine version"
+    )
+    parser.add_argument(
+        "-m", "--model", help="Model profile name from config/strata.yaml"
     )
     subparsers = parser.add_subparsers(dest="command")
 
@@ -918,6 +935,11 @@ Examples:
         help="Write sampling + thinking-budget defaults into the run config",
     )
 
+    subparsers.add_parser(
+        "models",
+        help="List configured model profiles in config/strata.yaml",
+    )
+
     comp_parser = subparsers.add_parser(
         "completion", help="Generate or install shell completion"
     )
@@ -928,6 +950,9 @@ Examples:
     )
 
     args = parser.parse_args()
+
+    if getattr(args, "model", None):
+        configure_runtime(args.model)
 
     if getattr(args, "version", False):
         print(get_engine_version())
@@ -951,6 +976,8 @@ Examples:
         sys.exit(cmd_api_monitor(args))
     elif args.command == "patch-sampling":
         sys.exit(cmd_patch_sampling(args))
+    elif args.command == "models":
+        sys.exit(cmd_models(args))
     elif args.command == "completion":
         sys.exit(cmd_completion(args))
     else:
