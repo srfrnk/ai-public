@@ -887,6 +887,7 @@ model add {provider}/{model} \\
 model large {provider}/{model}
 model small {provider}/{model}
 
+option default-mode yolo
 permissions allow bash edit write multiedit view ls grep glob agent fetch download todos lsp_definition lsp_references lsp_call_hierarchy lsp_replace_symbol lsp_rename lsp_symbols lsp_diagnostics lsp_restart job_output job_kill
 """
     with open(crush_dir / "crushrc", "w") as f:
