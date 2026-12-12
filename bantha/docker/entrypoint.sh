@@ -10,7 +10,7 @@ set -e
 # Parse configuration JSON passed via AGENT_NET_PLAN
 NET_PLAN="${AGENT_NET_PLAN:-}"
 
-if [ -n "$NET_PLAN" ]; then
+if [ -n "$NET_PLAN" ] && [ "${BANTHA_INTERNAL_NET:-0}" != "1" ]; then
     # 1. Flush existing iptables
     iptables -F
     iptables -X
@@ -52,19 +52,30 @@ if [ -n "$NET_PLAN" ]; then
         # 5. Start DNS filter gate & configure redirection
         DNS_ENABLED=$(python3 -c "import json, sys; d=json.loads(sys.argv[1]); print(d.get('dns', {}).get('enabled', True))" "$NET_PLAN")
         if [ "$DNS_ENABLED" = "True" ]; then
-            python3 /opt/sandbox/dns-gate.py "$NET_PLAN" >/dev/null 2>&1 &
+            DNS_GATE_UID=65534
+            DNS_GATE_LOG=/tmp/dns-gate.log
+            echo "[entrypoint] starting dns gate as uid $DNS_GATE_UID" >> "$DNS_GATE_LOG"
+            /usr/sbin/gosu "$DNS_GATE_UID:$DNS_GATE_UID" python3 /opt/sandbox/dns-gate.py "$NET_PLAN" >> "$DNS_GATE_LOG" 2>&1 &
             DNS_PID=$!
-
-            # Redirect unprivileged outbound UDP 53 to the DNS gate at the plan's gatePort
-            DNS_GATE_PORT=$(python3 -c "import json, sys; d=json.loads(sys.argv[1]); print(d.get('dns', {}).get('gatePort', ''))" "$NET_PLAN")
-            if [ -n "$DNS_GATE_PORT" ]; then
-            iptables -t nat -A OUTPUT -p udp --dport 53 -j REDIRECT --to-ports "$DNS_GATE_PORT"
+            # A silent gate death here means every allowlisted lookup times out
+            # (nothing listens on the gate port), so verify it actually came up.
+            sleep 1
+            if ! kill -0 "$DNS_PID" 2>/dev/null; then
+                echo "[entrypoint] dns gate (pid $DNS_PID) exited early" >> "$DNS_GATE_LOG"
             fi
 
-            # Allow root DNS gate process exclusively to make outbound UDP 53 to configured upstreams
+            # Redirect outbound UDP 53 to the DNS gate at the plan's gatePort.
+            # Exclude only the gate's own UID so its upstream queries are not redirected back
+            # to itself (nat OUTPUT sees every locally generated packet, gate included).
+            DNS_GATE_PORT=$(python3 -c "import json, sys; d=json.loads(sys.argv[1]); print(d.get('dns', {}).get('gatePort', ''))" "$NET_PLAN")
+            if [ -n "$DNS_GATE_PORT" ]; then
+            iptables -t nat -A OUTPUT -p udp --dport 53 -m owner ! --uid-owner "$DNS_GATE_UID" -j REDIRECT --to-ports "$DNS_GATE_PORT"
+            fi
+
+            # Allow the DNS gate UID exclusively to make outbound UDP 53 to configured upstreams
             UPSTREAMS=$(python3 -c "import json, sys; d=json.loads(sys.argv[1]); print(' '.join(d.get('dns', {}).get('upstreamServers', [])))" "$NET_PLAN")
             for up in $UPSTREAMS; do
-                iptables -A OUTPUT -p udp -d "$up" --dport 53 -m owner --uid-owner 0 -j ACCEPT
+                iptables -A OUTPUT -p udp -d "$up" --dport 53 -m owner --uid-owner "$DNS_GATE_UID" -j ACCEPT
             done
 
             # Drop any direct plain UDP/TCP DNS queries from non-root or unredirected sockets
@@ -249,8 +260,10 @@ if [ -f /opt/sandbox/libmaskmounts.so ]; then
                /proc/partitions > /opt/sandbox/.sanitized_partitions 2>/dev/null || true
         chmod 644 /opt/sandbox/.sanitized_partitions 2>/dev/null || true
     fi
-    echo '/opt/sandbox/libmaskmounts.so' > /etc/ld.so.preload
-    chmod 644 /etc/ld.so.preload
+    if [ ! -f /etc/ld.so.preload ]; then
+        echo '/opt/sandbox/libmaskmounts.so' > /etc/ld.so.preload
+        chmod 644 /etc/ld.so.preload
+    fi
 fi
 
 # Clean up all inference setup variables so the running agent process cannot inspect them

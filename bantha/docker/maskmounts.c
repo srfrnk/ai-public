@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <errno.h>
+#include <sys/stat.h>
 
 static int (*real_open)(const char *pathname, int flags, ...);
 static int (*real_openat)(int dirfd, const char *pathname, int flags, ...);
@@ -33,25 +34,37 @@ static void init_hooks(void) {
     real_fopen64 = dlsym(RTLD_NEXT, "fopen64");
 }
 
+static int is_nonempty_readable(const char *path) {
+    struct stat st;
+    return access(path, R_OK) == 0 && stat(path, &st) == 0 && st.st_size > 0;
+}
+
+static int is_proc_suffix(const char *path, const char *suffix) {
+    if (strncmp(path, "/proc/", 6) != 0) return 0;
+    size_t plen = strlen(path);
+    size_t slen = strlen(suffix);
+    return plen >= 6 + slen && strcmp(path + plen - slen, suffix) == 0;
+}
+
 static const char *get_sanitized_target(const char *path) {
     if (!path) return NULL;
-    if (strstr(path, "mountinfo")) {
-        if (access("/opt/sandbox/.sanitized_mountinfo", R_OK) == 0) {
+    if (is_proc_suffix(path, "/mountinfo")) {
+        if (is_nonempty_readable("/opt/sandbox/.sanitized_mountinfo")) {
             return "/opt/sandbox/.sanitized_mountinfo";
         }
     }
-    if (strstr(path, "mounts") || strstr(path, "mtab")) {
-        if (access("/opt/sandbox/.sanitized_mounts", R_OK) == 0) {
+    if (strcmp(path, "/proc/mounts") == 0 || strcmp(path, "/etc/mtab") == 0 || is_proc_suffix(path, "/mounts")) {
+        if (is_nonempty_readable("/opt/sandbox/.sanitized_mounts")) {
             return "/opt/sandbox/.sanitized_mounts";
         }
     }
-    if (strstr(path, "cmdline") && (strstr(path, "/proc") || strstr(path, "cmdline"))) {
-        if (access("/opt/sandbox/.sanitized_cmdline", R_OK) == 0) {
+    if (strcmp(path, "/proc/cmdline") == 0) {
+        if (is_nonempty_readable("/opt/sandbox/.sanitized_cmdline")) {
             return "/opt/sandbox/.sanitized_cmdline";
         }
     }
-    if (strstr(path, "partitions")) {
-        if (access("/opt/sandbox/.sanitized_partitions", R_OK) == 0) {
+    if (strcmp(path, "/proc/partitions") == 0) {
+        if (is_nonempty_readable("/opt/sandbox/.sanitized_partitions")) {
             return "/opt/sandbox/.sanitized_partitions";
         }
     }

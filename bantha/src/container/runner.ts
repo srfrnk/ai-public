@@ -22,6 +22,27 @@ export class ContainerRunner {
     this.dockerDir = dockerDir;
   }
 
+  private ensureInternalNetwork(): string {
+    const netName = 'bantha-internal';
+    try {
+      const out = execSync(`docker network inspect ${netName} --format '{{(index .IPAM.Config 0).Gateway}}'`, {
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore']
+      }).trim();
+      if (out) return out;
+    } catch {
+      try {
+        execSync(`docker network create --internal ${netName}`, { stdio: 'ignore' });
+        const out = execSync(`docker network inspect ${netName} --format '{{(index .IPAM.Config 0).Gateway}}'`, {
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+        if (out) return out;
+      } catch {}
+    }
+    return this.getDockerGatewayIp();
+  }
+
   private getDockerGatewayIp(): string {
     try {
       const out = execSync("docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}'", {
@@ -36,9 +57,14 @@ export class ContainerRunner {
   }
 
   public async run(agent: string, agentArgs: string[], currentHostWorkdir: string): Promise<number> {
-    const gatewayIp = this.getDockerGatewayIp();
+    const netPlan = this.netCompiler.compile();
+    const useInternalNet = netPlan.mode !== 'none';
+    const gatewayIp = useInternalNet ? this.ensureInternalNetwork() : this.getDockerGatewayIp();
     let broker: ActiveBroker | undefined;
     let serviceGateway: ActiveGateway | undefined;
+    let egressProxyProc: ReturnType<typeof spawn> | undefined;
+    let egressProxyCfgPath: string | undefined;
+    const EGRESS_PROXY_PORT = 18079;
 
     try {
       broker = await startBroker(this.config.secrets, gatewayIp);
@@ -53,11 +79,30 @@ export class ContainerRunner {
       console.warn(`[WARN] Failed to start service gateway proxy: ${err?.message || err}`);
     }
 
+    if (useInternalNet && this.dockerDir) {
+      const proxyScript = path.join(this.dockerDir, 'gateway', 'egress_proxy.py');
+      if (fs.existsSync(proxyScript)) {
+        egressProxyCfgPath = path.join(os.tmpdir(), `bantha-egress-${process.pid}-${Date.now()}.json`);
+        fs.writeFileSync(egressProxyCfgPath, JSON.stringify({
+          bind_ip: gatewayIp,
+          port: EGRESS_PROXY_PORT,
+          net_plan: netPlan
+        }));
+        egressProxyProc = spawn('python3', [proxyScript, egressProxyCfgPath], { stdio: 'ignore' });
+      }
+    }
+
     try {
-      return await this.runContainer(agent, agentArgs, currentHostWorkdir, gatewayIp, broker, serviceGateway);
+      return await this.runContainer(agent, agentArgs, currentHostWorkdir, gatewayIp, broker, serviceGateway, useInternalNet ? EGRESS_PROXY_PORT : undefined);
     } finally {
       await broker?.stop();
       await serviceGateway?.stop();
+      if (egressProxyProc && !egressProxyProc.killed) {
+        egressProxyProc.kill('SIGTERM');
+      }
+      if (egressProxyCfgPath && fs.existsSync(egressProxyCfgPath)) {
+        try { fs.unlinkSync(egressProxyCfgPath); } catch {}
+      }
     }
   }
 
@@ -67,7 +112,8 @@ export class ContainerRunner {
     currentHostWorkdir: string,
     gatewayIp: string,
     broker?: ActiveBroker,
-    serviceGateway?: ActiveGateway
+    serviceGateway?: ActiveGateway,
+    egressProxyPort?: number
   ): Promise<number> {
     return new Promise((resolve, reject) => {
       // 1. Generate unique session ID for this container execution
@@ -132,11 +178,11 @@ export class ContainerRunner {
         dockerArgs.push(`--cap-add=${cap}`);
       }
 
-      // Security options
-      if (this.config.container.runtime.security_opts) {
-        for (const opt of this.config.container.runtime.security_opts) {
-          dockerArgs.push(`--security-opt=${opt}`);
-        }
+      // Security options (always enforce no-new-privileges:true)
+      const securityOpts = new Set(this.config.container.runtime.security_opts || []);
+      securityOpts.add('no-new-privileges:true');
+      for (const opt of securityOpts) {
+        dockerArgs.push(`--security-opt=${opt}`);
       }
 
       // User ID & GID mapping
@@ -246,6 +292,7 @@ export class ContainerRunner {
         const epPath = path.join(this.dockerDir, 'entrypoint.sh');
         const setupPath = path.join(this.dockerDir, 'setup-agent.py');
         const libMaskPath = path.join(this.dockerDir, 'libmaskmounts.so');
+        const preloadPath = path.join(this.dockerDir, 'ld.so.preload');
         if (fs.existsSync(epPath)) {
           dockerArgs.push('-v', `${epPath}:/opt/sandbox/entrypoint.sh:ro`);
         }
@@ -255,11 +302,24 @@ export class ContainerRunner {
         if (fs.existsSync(libMaskPath)) {
           dockerArgs.push('-v', `${libMaskPath}:/opt/sandbox/libmaskmounts.so:ro`);
         }
+        if (fs.existsSync(preloadPath)) {
+          dockerArgs.push('-v', `${preloadPath}:/etc/ld.so.preload:ro`);
+        }
       }
 
       // Network isolation mode
       if (netPlan.mode === 'none') {
         dockerArgs.push('--network=none');
+      } else if (egressProxyPort) {
+        dockerArgs.push('--network=bantha-internal');
+        const proxyUrl = `http://${gatewayIp}:${egressProxyPort}`;
+        dockerArgs.push('-e', 'BANTHA_INTERNAL_NET=1');
+        dockerArgs.push('-e', `HTTP_PROXY=${proxyUrl}`);
+        dockerArgs.push('-e', `HTTPS_PROXY=${proxyUrl}`);
+        dockerArgs.push('-e', `http_proxy=${proxyUrl}`);
+        dockerArgs.push('-e', `https_proxy=${proxyUrl}`);
+        dockerArgs.push('-e', `NO_PROXY=localhost,127.0.0.1,${gatewayIp}`);
+        dockerArgs.push('-e', `no_proxy=localhost,127.0.0.1,${gatewayIp}`);
       }
 
       // Image
@@ -400,6 +460,9 @@ export class ContainerRunner {
     md += `\n- Your Home Directory: \`/home/sandbox\`\n\n`;
 
     md += `## 2. Network Destinations:\n`;
+    if (netPlan.mode !== 'none') {
+      md += `> **Internal Network & Egress Proxy:** This container runs on an isolated \`--internal\` Docker network with no direct internet routing. All allowed external HTTP/HTTPS traffic must go through the host egress proxy configured in \`HTTP_PROXY\` / \`HTTPS_PROXY\` (and \`http_proxy\` / \`https_proxy\`). If a tool ignores those environment variables, pass its proxy flag explicitly.\n\n`;
+    }
     md += `### External Network Destinations:\n`;
     if (netDests.length > 0) {
       for (const nd of netDests) {
