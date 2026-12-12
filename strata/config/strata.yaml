@@ -5,7 +5,7 @@
 # Keep engine-side values (port, context) in sync with bantha's container.yaml
 # and network.yaml.
 
-active_model: coder-iq1_m
+active_model: qwen4-35b-a3b
 
 service:
   host: 127.0.0.1
@@ -55,6 +55,28 @@ models:
       presence_penalty: 0.1
     # Thinking budget: caps the <think> block so it terminates instead of streaming
     # until max_tokens.
+    reasoning:
+      budget_tokens: 4096
+      effort: medium
+
+  qwen4-35b-a3b:
+    model: qwen4-35b-a3b-ud-q4_k_m
+    run_config_basename: strata-qwen4-35b-a3b-ud-q4_k_m.json
+    family: qwen4-35b-a3b
+    quant: UD-Q4_K_XL
+    kv: int8
+    vision: "yes"
+    context: 262144
+    parallel: 1
+    ram_keep_gib: 10
+    vram_reserve_mib: 1024
+    extra_env:
+      STRATA_QWEN4_SHOW: "1"
+    sampling:
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 20
+      presence_penalty: 0.1
     reasoning:
       budget_tokens: 4096
       effort: medium

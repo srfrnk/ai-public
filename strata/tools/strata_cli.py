@@ -42,6 +42,7 @@ def configure_runtime(model_name=None):
     global VRAM_RESERVE_MIB, RAM_KEEP_GIB, PARALLEL_SLOTS, CONTEXT_SIZE
     global SECURITY_OPT, CAP_DROP, PIDS_LIMIT, MEMLIMIT, DATA_VOLUME
     global ENGINE_FAMILY, ENGINE_QUANT, ENGINE_KV, ENGINE_VISION
+    global EXTRA_ENV
     global SAFE_RAM_STRATA_SET, CONFIG_IN_VOLUME, CONFIG_INSTALL_IN_VOLUME, CONFIG_CANDIDATES_IN_VOLUME
     global SAMPLING_DEFAULTS, REASONING_KEYS, START_TIMEOUT_S
 
@@ -87,6 +88,7 @@ def configure_runtime(model_name=None):
     ENGINE_QUANT = os.environ.get("STRATA_MODEL_QUANT", str(model_cfg["quant"]))
     ENGINE_KV = os.environ.get("STRATA_KV", str(model_cfg["kv"]))
     ENGINE_VISION = os.environ.get("STRATA_VISION", str(model_cfg["vision"]))
+    EXTRA_ENV = model_cfg.get("extra_env") or {}
 
     SAFE_RAM_STRATA_SET = f"resident-experts=on ram-keep-gib={RAM_KEEP_GIB} kv-grow=on vram-reserve-mib={VRAM_RESERVE_MIB}"
     CONFIG_IN_VOLUME = f"/data/config/{RUN_CONFIG_BASENAME}"
@@ -647,10 +649,14 @@ def cmd_start(args):
         f"PARALLEL={PARALLEL_SLOTS}",
         "-e",
         f"STRATA_SET={SAFE_RAM_STRATA_SET}",
+    ]
+    for k, v in EXTRA_ENV.items():
+        cmd.extend(["-e", f"{k}={v}"])
+    cmd.extend([
         "--stop-timeout",
         str(STOP_GRACE_S),
         IMAGE_NAME,
-    ]
+    ])
     subprocess.check_call(cmd)
     print(
         "Container started. Loading model weights into RAM and part into VRAM; "
