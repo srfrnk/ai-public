@@ -34,6 +34,7 @@ export interface InferenceConfig extends InferenceEngine {
   base_url?: string;          // Inference URL for container or remote; synthesised from bridge_ip:port/v1 if omitted
   context_window?: number;    // Context length (default: 262144)
   max_tokens?: number;        // Max output tokens (default: 8192)
+  supports_images?: boolean;  // Multimodal image input support (default: true)
   api_key?: string;           // Optional API key (default: "none")
   active?: string;            // Active provider name
   providers?: Record<string, InferenceConfig>; // Named providers; `active` picks one
@@ -67,6 +68,7 @@ export interface ContainerConfig {
     cpu_limit: number;
     run_as_user: boolean;
     workdir: string;
+    clipboard_images?: boolean;
     cap_add: string[];
     security_opts: string[];
   };
@@ -485,6 +487,7 @@ runtime:
   cpu_limit: 8.0          # Default: 8 CPU cores
   run_as_user: true       # Run with host UID:GID
   workdir: "auto"         # Mounts and sets current working directory if allowed
+  clipboard_images: true  # Read-only image/png X11 clipboard bridge for Ctrl+V paste
   cap_add:
     - "NET_ADMIN"         # For container iptables / netfilter
   security_opts:

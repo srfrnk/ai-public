@@ -7,6 +7,7 @@ import { LoadedSandboxConfig } from '../config/loader';
 import { MountPlanner, PlannedMount } from './mounts';
 import { startBroker, ActiveBroker } from '../secrets/broker';
 import { startServiceGateway, resolveGatewayServices, ActiveGateway, INFERENCE_GATEWAY_PORT } from '../gateway/service-gateway';
+import { startClipboardBridge, ActiveClipboardBridge } from '../clipboard/x11-bridge';
 import { NetworkRulesCompiler, CompiledNetworkPlan } from '../network/rules-compiler';
 
 export class ContainerRunner {
@@ -62,6 +63,7 @@ export class ContainerRunner {
     const gatewayIp = useInternalNet ? this.ensureInternalNetwork() : this.getDockerGatewayIp();
     let broker: ActiveBroker | undefined;
     let serviceGateway: ActiveGateway | undefined;
+    let clipboardBridge: ActiveClipboardBridge | undefined;
     let egressProxyProc: ReturnType<typeof spawn> | undefined;
     let egressProxyCfgPath: string | undefined;
     const EGRESS_PROXY_PORT = 18079;
@@ -79,6 +81,14 @@ export class ContainerRunner {
       console.warn(`[WARN] Failed to start service gateway proxy: ${err?.message || err}`);
     }
 
+    if (useInternalNet && this.config.container.runtime.clipboard_images !== false) {
+      try {
+        clipboardBridge = await startClipboardBridge(gatewayIp, this.dockerDir);
+      } catch (err: any) {
+        console.warn(`[WARN] Failed to start clipboard image bridge: ${err?.message || err}`);
+      }
+    }
+
     if (useInternalNet && this.dockerDir) {
       const proxyScript = path.join(this.dockerDir, 'gateway', 'egress_proxy.py');
       if (fs.existsSync(proxyScript)) {
@@ -93,10 +103,11 @@ export class ContainerRunner {
     }
 
     try {
-      return await this.runContainer(agent, agentArgs, currentHostWorkdir, gatewayIp, broker, serviceGateway, useInternalNet ? EGRESS_PROXY_PORT : undefined);
+      return await this.runContainer(agent, agentArgs, currentHostWorkdir, gatewayIp, broker, serviceGateway, useInternalNet ? EGRESS_PROXY_PORT : undefined, clipboardBridge);
     } finally {
       await broker?.stop();
       await serviceGateway?.stop();
+      await clipboardBridge?.stop();
       if (egressProxyProc && !egressProxyProc.killed) {
         egressProxyProc.kill('SIGTERM');
       }
@@ -113,7 +124,8 @@ export class ContainerRunner {
     gatewayIp: string,
     broker?: ActiveBroker,
     serviceGateway?: ActiveGateway,
-    egressProxyPort?: number
+    egressProxyPort?: number,
+    clipboardBridge?: ActiveClipboardBridge
   ): Promise<number> {
     return new Promise((resolve, reject) => {
       // 1. Generate unique session ID for this container execution
@@ -128,6 +140,11 @@ export class ContainerRunner {
       // Allow the container to reach the host secret broker
       if (broker) {
         netPlan.egressRules.push({ proto: 'tcp', ips: [broker.host], ports: [broker.port] });
+      }
+
+      // Allow the container to reach the read-only image-only X11 clipboard bridge
+      if (clipboardBridge) {
+        netPlan.egressRules.push({ proto: 'tcp', ips: [clipboardBridge.host], ports: [clipboardBridge.port] });
       }
 
       // If service gateway is active, allow egress to the proxy ports and block direct access to original host services
@@ -222,6 +239,7 @@ export class ContainerRunner {
       const infContext = String(infConfig.context_window);
       const infMaxTokens = String(infConfig.max_tokens);
       const infApiKey = infConfig.api_key!;
+      const infSupportsImages = String(infConfig.supports_images !== false);
 
       dockerArgs.push('-e', `INFERENCE_PROVIDER=${infProvider}`);
       dockerArgs.push('-e', `INFERENCE_MODEL=${infModel}`);
@@ -229,6 +247,7 @@ export class ContainerRunner {
       dockerArgs.push('-e', `INFERENCE_CONTEXT_WINDOW=${infContext}`);
       dockerArgs.push('-e', `INFERENCE_MAX_TOKENS=${infMaxTokens}`);
       dockerArgs.push('-e', `INFERENCE_API_KEY=${infApiKey}`);
+      dockerArgs.push('-e', `INFERENCE_SUPPORTS_IMAGES=${infSupportsImages}`);
 
       // Hermes policy configuration (read from container.yaml under `hermes:`)
       const hermesCfg = this.config.container.hermes;
@@ -261,7 +280,14 @@ export class ContainerRunner {
       dockerArgs.push('-e', `TARGET_AGENT=${agent}`);
 
       // Pass Allowed Host Environment Variables
-      const allowedEnvNames = this.injectAllowedEnvironment(dockerArgs, broker?.withheldHostEnv || []);
+      const withheldEnv = [...(broker?.withheldHostEnv || [])];
+      if (clipboardBridge) {
+        withheldEnv.push('DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY');
+      }
+      const allowedEnvNames = this.injectAllowedEnvironment(dockerArgs, withheldEnv);
+      if (clipboardBridge) {
+        dockerArgs.push('-e', `DISPLAY=${clipboardBridge.display}`);
+      }
       // Brokered credentials (placeholder token + proxy URL); passed after forwarded env so they win
       if (broker) {
         for (const [k, v] of Object.entries(broker.containerEnv)) {

@@ -5,7 +5,8 @@ provider add strata --type openai-compat \
 model add strata/${STRATA_MODEL} \
   --name "Strata ${STRATA_MODEL}" \
   --context-window ${STRATA_CONTEXT_WINDOW} \
-  --default-max-tokens ${STRATA_MAX_TOKENS}
+  --default-max-tokens ${STRATA_MAX_TOKENS} \
+  --supports-images true
 
 model large strata/${STRATA_MODEL}
 model small strata/${STRATA_MODEL}

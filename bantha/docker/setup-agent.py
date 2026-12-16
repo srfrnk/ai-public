@@ -969,6 +969,11 @@ Use the `crush-session` MCP tools (`get_session_title`, `set_session_title`) to 
 
 CRUSH_SESSION_RULE_MD = """# Session Titling
 When the current session is untitled and the user's goal is clear, follow the `session-titling` skill and call the `crush-session` MCP's `set_session_title` tool once to name the session.
+
+# Tool Usage
+- There is NO `read` tool in Crush. Always use `view` to read files.
+- Only invoke tools declared in your tool schema (`view`, `edit`, `multiedit`, `write`, `bash`, `ls`, `grep`, `glob`, `todos`, `lsp_*`, etc.). Calling an undeclared tool name causes raw `<tool_call>` XML to leak as plain text and prematurely ends your turn.
+- When calling `todos`, always wrap the full list in the `todos` array parameter (`{"todos": [{"content": "...", "status": "...", "active_form": "..."}, ...]}`). Never pass a single item's fields (`content`, `status`, `active_form`) at the top level.
 """
 
 
@@ -1068,6 +1073,8 @@ def main():
     context_window = os.environ.get("INFERENCE_CONTEXT_WINDOW") or (sys.argv[4] if len(sys.argv) > 4 else "")
     max_tokens = os.environ.get("INFERENCE_MAX_TOKENS") or (sys.argv[5] if len(sys.argv) > 5 else "")
     api_key = os.environ.get("INFERENCE_API_KEY") or (sys.argv[6] if len(sys.argv) > 6 else "")
+    supports_images_raw = os.environ.pop("INFERENCE_SUPPORTS_IMAGES", "true").strip().lower()
+    supports_images = supports_images_raw not in ("false", "0", "no", "off")
     if not all([provider, model, base_url, context_window, max_tokens, api_key]):
         print("[setup-agent] Inference config incomplete (set INFERENCE_* env vars or pass argv); skipping agent wiring")
         setup_shared(Path(os.environ.get("HOME", "/home/sandbox")))
@@ -1119,7 +1126,8 @@ OPENAI_API_KEY: {api_key}
 model add {provider}/{model} \\
   --name "{model}" \\
   --context-window {context_window} \\
-  --default-max-tokens {max_tokens}
+  --default-max-tokens {max_tokens} \\
+  --supports-images {"true" if supports_images else "false"}
 
 model large {provider}/{model}
 model small {provider}/{model}
@@ -1155,6 +1163,7 @@ permissions allow bash edit write multiedit view ls grep glob agent fetch downlo
                         "name": model,
                         "contextWindow": int(context_window),
                         "maxTokens": int(max_tokens),
+                        "input": ["text", "image"] if supports_images else ["text"],
                         "toolCalling": True
                     }
                 ]

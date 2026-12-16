@@ -12,6 +12,7 @@
       "name": "Strata ${STRATA_MODEL}",
       "contextWindow": ${STRATA_CONTEXT_WINDOW},
       "maxTokens": ${STRATA_MAX_TOKENS},
+      "input": ["text", "image"],
       "toolCalling": true
     }
   ]

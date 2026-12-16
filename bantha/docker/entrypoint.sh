@@ -267,7 +267,7 @@ if [ -f /opt/sandbox/libmaskmounts.so ]; then
 fi
 
 # Clean up all inference setup variables so the running agent process cannot inspect them
-unset INFERENCE_PROVIDER INFERENCE_MODEL INFERENCE_BASE_URL INFERENCE_CONTEXT_WINDOW INFERENCE_MAX_TOKENS INFERENCE_API_KEY
+unset INFERENCE_PROVIDER INFERENCE_MODEL INFERENCE_BASE_URL INFERENCE_CONTEXT_WINDOW INFERENCE_MAX_TOKENS INFERENCE_API_KEY INFERENCE_SUPPORTS_IMAGES
 
 chown -R "$HOST_UID:$HOST_GID" /home/sandbox 2>/dev/null || true
 

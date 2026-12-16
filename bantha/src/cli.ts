@@ -319,6 +319,10 @@ function printExposureSummary(workdir: string, config: any, infState?: Inference
     console.log(`  │   └─ none`);
   }
 
+  // Clipboard Image Bridge
+  const clipEnabled = config.network.mode !== 'none' && config.container.runtime?.clipboard_images !== false;
+  console.log(`  ├─ Clipboard Images: ${clipEnabled ? 'enabled (read-only image/png X11 bridge; text clipboard withheld)' : 'disabled'}`);
+
   // Allowed Host Env
   console.log(`  ├─ Allowed Host Env (${allowedEnv.length} allowed, ${blockedEnvCount} blocked):`);
   if (allowedEnv.length > 0) {
@@ -383,6 +387,7 @@ function printStatus(config: any, infInfo?: InferenceProbe) {
   console.log(`Memory Limit:        ${config.container.runtime.memory_limit}`);
   console.log(`CPU Limit:           ${config.container.runtime.cpu_limit}`);
   console.log(`Network Mode:        ${config.network.mode} (Default: ${config.network.default_policy})`);
+  console.log(`Clipboard Images:    ${config.network.mode !== 'none' && config.container.runtime?.clipboard_images !== false ? 'ENABLED (read-only image/png)' : 'DISABLED'}`);
   console.log(`SNTP Blocked:        ${!config.network.sntp?.enabled}`);
   console.log(`DNS Filtering:       ${config.network.dns?.enabled ? 'ACTIVE' : 'DISABLED'}`);
 
