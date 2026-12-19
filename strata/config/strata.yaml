@@ -69,7 +69,7 @@ models:
     context: 262144
     parallel: 1
     ram_keep_gib: 10
-    vram_reserve_mib: 1024
+    vram_reserve_mib: 2048
     extra_env:
       STRATA_QWEN4_SHOW: "1"
     sampling:

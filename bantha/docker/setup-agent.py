@@ -6,6 +6,7 @@ or user-specified via INFERENCE_* env vars), and syncs shared MCP and skills.
 """
 
 import os
+from urllib.parse import urlsplit
 import sys
 import json
 import re
@@ -75,7 +76,13 @@ def setup_shared(home: Path):
     hub_servers = {}
     if shared_mcp.exists():
         try:
-            hub_servers = json.loads(shared_mcp.read_text()).get("mcpServers", {}) or {}
+            raw_mcp = shared_mcp.read_text()
+            # "{gateway}" resolves to the host gateway IP as seen from this container; the runner
+            # already points INFERENCE_BASE_URL at it, so reuse its host instead of hardcoding one.
+            gateway_host = urlsplit(os.environ.get("INFERENCE_BASE_URL", "")).hostname
+            if gateway_host:
+                raw_mcp = raw_mcp.replace("{gateway}", gateway_host)
+            hub_servers = json.loads(raw_mcp).get("mcpServers", {}) or {}
         except Exception:
             hub_servers = {}
 

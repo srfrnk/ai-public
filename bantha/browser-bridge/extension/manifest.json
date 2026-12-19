@@ -1,0 +1,43 @@
+{
+  "manifest_version": 3,
+  "name": "Bantha Browser Bridge",
+  "version": "1.0.0",
+  "description": "Empowers Bantha to interact with your running Chrome session safely with visual confirmations.",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "scripting",
+    "activeTab",
+    "storage",
+    "cookies",
+    "debugger",
+    "declarativeNetRequest",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Bantha Chrome Control"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "overlay.css"
+      ],
+      "run_at": "document_end"
+    }
+  ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmJsldfK00UtKyORB4kFCceeETYjNTDoGa27J5SDc/mvhcWSUi/j/9t/cHdjv6kJaOIleF9/lKg60w8hqvaKuAzT0/QFvBYRevV4ZPufit0jempIH0GxYuxSfcWKC1e9ucPSADJQ4CR8XnkJgFDN7rJPpWSnvD6TpL5QwzIPDxosy8AOjvJExVAP0+Wb5XmxuNrK62qVfdz2t5zoa92htTJ4p7rUl7CNaxgP4LMbqmaKNs1NsRrlPPwoudKRbpHTMVyIuQxxblSfGujpDPtgprHIxO2aiiTTtfqAkBhO86qPhKGRpL9moWz99k1XkSF4DABwI2Goy6QhCRF2xxtKFpQIDAQAB"
+}
