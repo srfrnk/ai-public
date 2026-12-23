@@ -5,7 +5,9 @@
 # Keep engine-side values (port, context) in sync with bantha's container.yaml
 # and network.yaml.
 
+# active_model: nemochonk-nano-95b-a7b
 active_model: qwen4-35b-a3b
+# active_model: coder-iq1_m
 
 service:
   host: 127.0.0.1
@@ -77,6 +79,29 @@ models:
       top_p: 0.95
       top_k: 20
       presence_penalty: 0.1
+    reasoning:
+      budget_tokens: 4096
+      effort: medium
+
+  nemochonk-nano-95b-a7b:
+    model: nemochonk-nano-95b-a7b
+    run_config_basename: strata-nemochonk-nano-95b-a7b.json
+    family: nemochonk
+    # quant: ultra
+    quant: compact
+    kv: int8
+    vision: "yes"
+    context: 262144
+    parallel: 1
+    ram_keep_gib: 10
+    vram_reserve_mib: 3072
+    # NemoChonk-Nano-95B-A7B sampling contract: temp=1.0, top_p=1.0, no penalties
+    # (nemochonk_kind.py refuses presence_penalty/repetition_penalty).
+    sampling:
+      temperature: 1.0
+      top_p: 1.0
+      top_k: 64
+      presence_penalty: 0.0
     reasoning:
       budget_tokens: 4096
       effort: medium

@@ -132,34 +132,100 @@ export async function startServiceGateway(
   const tmpConfig = path.join(os.tmpdir(), `bantha-gw-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
   fs.writeFileSync(tmpConfig, JSON.stringify(gatewayConfigs, null, 2), 'utf-8');
 
-  const proc: ChildProcess = spawn('python3', [gatewayScript, tmpConfig], {
-    stdio: ['ignore', 'pipe', 'pipe']
-  });
+  let stopped = false;
+  let restartCount = 0;
+  let restartTimer: NodeJS.Timeout | undefined;
+  let proc: ChildProcess | undefined;
+  const maxRestarts = 10;
 
-  // Wait briefly for gateway to bind
-  await new Promise<void>((resolve) => {
-    let resolved = false;
-    const onData = () => {
-      if (!resolved) {
-        resolved = true;
-        resolve();
+  const spawnGateway = (onStartup?: (err?: Error) => void) => {
+    let settled = false;
+    let stderrBuf = '';
+    let stdoutBuf = '';
+    let readySeen = false;
+
+    const finish = (err?: Error) => {
+      if (!settled) {
+        settled = true;
+        onStartup?.(err);
       }
     };
-    proc.stdout?.on('data', onData);
-    proc.stderr?.on('data', onData);
-    setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        resolve();
+
+    const child = spawn('python3', [gatewayScript, tmpConfig], {
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    proc = child;
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf-8');
+      stdoutBuf += text;
+      if (!readySeen && stdoutBuf.includes('Listening on')) {
+        readySeen = true;
+        restartCount = 0;
+        finish();
       }
-    }, 400);
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf-8');
+      stderrBuf += text;
+      process.stderr.write(`[bantha-gateway] ${text}`);
+    });
+
+    child.on('error', (err) => {
+      finish(new Error(`Failed to spawn gateway.py: ${err.message}`));
+    });
+
+    child.on('exit', (code, signal) => {
+      if (stopped) {
+        finish();
+        return;
+      }
+      const reason = signal ? `signal ${signal}` : `code ${code}`;
+      const detail = stderrBuf.trim() ? `: ${stderrBuf.trim()}` : '';
+      if (!readySeen) {
+        finish(new Error(`Service gateway exited during startup (${reason})${detail}`));
+        return;
+      }
+      if (restartCount >= maxRestarts) {
+        console.error(`[bantha-gateway] Exited unexpectedly (${reason})${detail}; max restarts (${maxRestarts}) reached`);
+        return;
+      }
+      restartCount++;
+      const delayMs = Math.min(2000, 250 * restartCount);
+      console.warn(`[bantha-gateway] Exited unexpectedly (${reason})${detail}; restarting in ${delayMs}ms (${restartCount}/${maxRestarts})`);
+      restartTimer = setTimeout(() => {
+        if (!stopped) {
+          spawnGateway();
+        }
+      }, delayMs);
+    });
+
+    setTimeout(() => {
+      if (!settled && child.exitCode === null) {
+        readySeen = true;
+        finish();
+      }
+    }, 600);
+  };
+
+  await new Promise<void>((resolve, reject) => {
+    spawnGateway((err) => {
+      if (err) reject(err);
+      else resolve();
+    });
   });
 
   return {
     services: activeServices,
     stop: async () => {
+      stopped = true;
+      if (restartTimer) {
+        clearTimeout(restartTimer);
+        restartTimer = undefined;
+      }
       try {
-        proc.kill('SIGTERM');
+        proc?.kill('SIGTERM');
       } catch {}
       try {
         if (fs.existsSync(tmpConfig)) {

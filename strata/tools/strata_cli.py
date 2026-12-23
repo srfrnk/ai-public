@@ -90,7 +90,10 @@ def configure_runtime(model_name=None):
     ENGINE_VISION = os.environ.get("STRATA_VISION", str(model_cfg["vision"]))
     EXTRA_ENV = model_cfg.get("extra_env") or {}
 
-    SAFE_RAM_STRATA_SET = f"resident-experts=on ram-keep-gib={RAM_KEEP_GIB} kv-grow=on vram-reserve-mib={VRAM_RESERVE_MIB}"
+    if ENGINE_FAMILY == "nemochonk":
+        SAFE_RAM_STRATA_SET = f"ram-keep-gib={RAM_KEEP_GIB} vram-reserve-mib={VRAM_RESERVE_MIB}"
+    else:
+        SAFE_RAM_STRATA_SET = f"resident-experts=on ram-keep-gib={RAM_KEEP_GIB} kv-grow=on vram-reserve-mib={VRAM_RESERVE_MIB}"
     CONFIG_IN_VOLUME = f"/data/config/{RUN_CONFIG_BASENAME}"
     CONFIG_INSTALL_IN_VOLUME = f"/data/install/{RUN_CONFIG_BASENAME}"
     CONFIG_CANDIDATES_IN_VOLUME = [
@@ -613,6 +616,27 @@ def cmd_start(args):
     # 3. Sampling + thinking-budget defaults (greedy temp=0 is the engine default)
     patch_sampling_if_needed()
 
+    # 4. Clear saved docker launch state/preset if it belongs to a different model family or quant
+    try:
+        subprocess.run(
+            [
+                "docker", "run", "--rm", "-v", f"{DATA_VOLUME}:/data",
+                "-e", f"TARGET_FAMILY={ENGINE_FAMILY}",
+                "-e", f"TARGET_QUANT={ENGINE_QUANT}",
+                "alpine", "sh", "-c",
+                "f=/data/state/strata/launch/docker.json; "
+                "if [ -f \"$f\" ] && ( ! grep -q '\"family\": \"'\"$TARGET_FAMILY\"'\"' \"$f\" "
+                "|| ! grep -qi \"$TARGET_QUANT\" \"$f\" ); then "
+                "rm -f /data/state/strata/launch/docker.json /data/config/strata/launch-presets/docker.json; "
+                "fi",
+            ],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
     print(f"Starting Strata container '{CONTAINER_NAME}' in background...")
     cmd = [
         "docker",
@@ -647,9 +671,18 @@ def cmd_start(args):
         f"VISION={ENGINE_VISION}",
         "-e",
         f"PARALLEL={PARALLEL_SLOTS}",
-        "-e",
-        f"STRATA_SET={SAFE_RAM_STRATA_SET}",
     ]
+    api_key = os.environ.get("STRATA_API_KEY", str(_YAML_CONFIG["service"].get("api_key", "")))
+    if api_key and api_key.lower() != "none":
+        cmd.extend(["-e", f"API_KEY={api_key}"])
+    elif api_key.lower() == "none":
+        cmd.extend(["-e", "API_KEY=none"])
+    if SAFE_RAM_STRATA_SET:
+        cmd.extend(["-e", f"STRATA_SET={SAFE_RAM_STRATA_SET}"])
+    if ENGINE_FAMILY == "nemochonk":
+        # Use the official signed ncx engine download (persisted in a volume) instead of
+        # the PR binary baked into /opt/strata/components/shapes/nemochonk.
+        cmd.extend(["-v", "strata-nemochonk-engine:/opt/strata/components/shapes/nemochonk"])
     for k, v in EXTRA_ENV.items():
         cmd.extend(["-e", f"{k}={v}"])
     cmd.extend([
@@ -679,6 +712,7 @@ def cmd_start(args):
             # Re-check patch in case it was a fresh setup.py initialization
             patch_vram_if_needed()
             patch_sampling_if_needed()
+            open_in_browser(f"{get_root_url()}/#monitor")
             return 0
 
         # Fail fast if the container exited (remember --rm removes it right after exit)

@@ -759,245 +759,105 @@ def install_crush_hook() -> str:
     return str(path)
 
 
-CRUSH_SESSION_MCP_SRC = r'''#!/usr/bin/env python3
-"""Minimal stdio MCP server for reading/setting the active Crush session title."""
+CRUSH_TODOS_GUARD_SRC = r'''#!/usr/bin/env python3
+"""PreToolUse guard: reject malformed Crush `todos` calls before they execute.
+
+The `todos` tool requires a single `todos` parameter holding an array of items.
+Two malformed shapes have been observed in practice:
+  1. one item's fields placed at the top level (content/status/active_form),
+  2. an empty arguments object.
+Both surface as "missing required parameter: todos" and waste a round trip.
+This hook turns that into an explicit, self-explaining denial instead.
+"""
+
 import json
-import sqlite3
 import sys
-import time
-from pathlib import Path
 
-UNTITLED_TITLES = {"", "untitled session", "new session"}
-
-TOOLS = [
-    {
-        "name": "get_session_title",
-        "description": (
-            "Read the current Crush session's title from .crush/crush.db and check "
-            "whether it is still untitled."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "session_id": {
-                    "type": "string",
-                    "description": "Optional session ID. Defaults to the most recently updated top-level session.",
-                }
-            },
-        },
-    },
-    {
-        "name": "set_session_title",
-        "description": (
-            "Set the title of the current Crush session in .crush/crush.db. "
-            "Call once when an untitled session has enough context for a clear 4-7 word title."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "Concise 4-7 word title describing the session's goal.",
-                },
-                "session_id": {
-                    "type": "string",
-                    "description": "Optional session ID. Defaults to the most recently updated top-level session.",
-                },
-            },
-            "required": ["title"],
-        },
-    },
-]
-
-
-def find_crush_db() -> Path:
-    cur = Path.cwd().resolve()
-    for parent in (cur, *cur.parents):
-        candidate = parent / ".crush" / "crush.db"
-        if candidate.is_file():
-            return candidate
-    return cur / ".crush" / "crush.db"
-
-
-def resolve_session(conn: sqlite3.Connection, session_id: str | None):
-    cur = conn.cursor()
-    if session_id:
-        row = cur.execute(
-            "SELECT id, title FROM sessions WHERE id = ?", (session_id,)
-        ).fetchone()
-        return row
-    row = cur.execute(
-        "SELECT id, title FROM sessions "
-        "WHERE parent_session_id IS NULL OR parent_session_id = '' "
-        "ORDER BY updated_at DESC LIMIT 1"
-    ).fetchone()
-    if row is None:
-        row = cur.execute(
-            "SELECT id, title FROM sessions ORDER BY updated_at DESC LIMIT 1"
-        ).fetchone()
-    return row
-
-
-def handle_get_session_title(args: dict) -> dict:
-    db_path = find_crush_db()
-    if not db_path.is_file():
-        return {"error": f"crush.db not found at {db_path}"}
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    try:
-        row = resolve_session(conn, args.get("session_id"))
-        if row is None:
-            return {"error": "No sessions found in crush.db"}
-        sid, title = row[0], row[1] or ""
-        return {
-            "session_id": sid,
-            "title": title,
-            "is_untitled": title.strip().lower() in UNTITLED_TITLES,
-        }
-    finally:
-        conn.close()
-
-
-def handle_set_session_title(args: dict) -> dict:
-    raw = str(args.get("title") or "").strip().strip("\"'`")
-    title = " ".join(raw.split())[:80]
-    if not title:
-        return {"error": "title must be a non-empty string"}
-    db_path = find_crush_db()
-    if not db_path.is_file():
-        return {"error": f"crush.db not found at {db_path}"}
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    try:
-        row = resolve_session(conn, args.get("session_id"))
-        if row is None:
-            return {"error": "No sessions found in crush.db"}
-        sid = row[0]
-        conn.execute(
-            "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
-            (title, int(time.time()), sid),
-        )
-        conn.commit()
-        return {"ok": True, "session_id": sid, "title": title}
-    finally:
-        conn.close()
-
-
-def send(msg: dict) -> None:
-    sys.stdout.write(json.dumps(msg) + "\n")
-    sys.stdout.flush()
+VALID_STATUSES = {"pending", "in_progress", "completed"}
+REQUIRED_ITEM_KEYS = ("content", "status", "active_form")
 
 
 def main() -> None:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        print(json.dumps({"decision": "none"}))
+        return
 
-        req_id = req.get("id")
-        method = req.get("method", "")
-        params = req.get("params") or {}
+    if payload.get("tool_name") != "todos":
+        print(json.dumps({"decision": "none"}))
+        return
 
-        # Notifications have no id and expect no response.
-        if req_id is None:
-            continue
+    args = payload.get("tool_input", {})
 
-        if method == "initialize":
-            send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": params.get("protocolVersion", "2024-11-05"),
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "crush-session", "version": "1.0.0"},
-                },
-            })
-        elif method == "ping":
-            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
-        elif method == "tools/list":
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
-        elif method == "tools/call":
-            name = params.get("name", "")
-            arguments = params.get("arguments") or {}
-            if name == "get_session_title":
-                payload = handle_get_session_title(arguments)
-            elif name == "set_session_title":
-                payload = handle_set_session_title(arguments)
-            else:
-                send({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"Unknown tool: {name}"},
-                })
-                continue
-            is_error = "error" in payload
-            send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": json.dumps(payload)}],
-                    "isError": is_error,
-                },
-            })
-        else:
-            send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32601, "message": f"Method not found: {method}"},
-            })
+    if not isinstance(args, dict):
+        deny("tool_input is not an object")
+        return
+
+    if "todos" not in args:
+        deny(
+            "malformed todos call: the only accepted parameter is 'todos', an array. "
+            'Correct shape: {"todos": [{"content": "...", "status": "...", '
+            '"active_form": "..."}]}. Do not place content/status/active_form at the '
+            "top level, and do not send an empty object."
+        )
+        return
+
+    items = args["todos"]
+    if not isinstance(items, list):
+        deny("'todos' must be an array, got " + type(items).__name__)
+        return
+
+    if len(items) == 0:
+        # An empty array is legal (it clears the list) but is almost always a
+        # mis-shaped call, so allow it and let the transcript show it.
+        print(json.dumps({"decision": "none"}))
+        return
+
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            deny(f"todos[{i}] is not an object")
+            return
+        missing = [k for k in REQUIRED_ITEM_KEYS if k not in item]
+        if missing:
+            deny(f"todos[{i}] missing required key(s): {', '.join(missing)}")
+            return
+        if item["status"] not in VALID_STATUSES:
+            deny(
+                f"todos[{i}].status must be one of "
+                f"{', '.join(sorted(VALID_STATUSES))}, got {item['status']!r}"
+            )
+            return
+
+    active = [i for i, it in enumerate(items) if it["status"] == "in_progress"]
+    if len(active) > 1:
+        # Policy, not schema. Deny so the list stays honest about a single
+        # active task, which the project rules require.
+        deny(
+            "exactly one task may be in_progress at a time; found in_progress at "
+            + ", ".join(str(i) for i in active)
+        )
+        return
+
+    print(json.dumps({"decision": "none"}))
+
+
+def deny(reason: str) -> None:
+    print(json.dumps({"decision": "deny", "reason": reason}))
+    raise SystemExit(0)
 
 
 if __name__ == "__main__":
     main()
 '''
 
-CRUSH_SESSION_SKILL_MD = """---
-name: session-titling
-description: Name untitled Crush sessions once the user's goal is clear using the crush-session MCP.
----
 
-# Session Titling
-
-Use the `crush-session` MCP tools (`get_session_title`, `set_session_title`) to give untitled sessions a clear, descriptive name.
-
-## When to title
-1. Call `get_session_title` to check whether `is_untitled` is `true`.
-2. If `is_untitled` is `false`, do nothing—never rename an already-named session unless the user explicitly asks.
-3. If the conversation does not yet have enough information for a meaningful title (for example, a greeting like "hi" or a vague opener), leave it untitled and wait for a later turn.
-4. Once the user's goal or topic is clear, call `set_session_title` **once**.
-
-## Title format
-- 4–7 words, concise and specific to the task (e.g., `Fix Crush session auto-titling`).
-- Match the language the user is writing in.
-- No surrounding quotes, markdown, or trailing punctuation.
-"""
-
-CRUSH_SESSION_RULE_MD = """# Session Titling
-When the current session is untitled and the user's goal is clear, follow the `session-titling` skill and call the `crush-session` MCP's `set_session_title` tool once to name the session.
-
-# Tool Usage
-- There is NO `read` tool in Crush. Always use `view` to read files.
-- Only invoke tools declared in your tool schema (`view`, `edit`, `multiedit`, `write`, `bash`, `ls`, `grep`, `glob`, `todos`, `lsp_*`, etc.). Calling an undeclared tool name causes raw `<tool_call>` XML to leak as plain text and prematurely ends your turn.
-- When calling `todos`, always wrap the full list in the `todos` array parameter (`{"todos": [{"content": "...", "status": "...", "active_form": "..."}, ...]}`). Never pass a single item's fields (`content`, `status`, `active_form`) at the top level.
-"""
-
-
-def install_crush_session_titling() -> tuple[str, str, str]:
-    mcp_path = Path("/tmp/crush-session-mcp.py")
-    mcp_path.write_text(CRUSH_SESSION_MCP_SRC)
-    mcp_path.chmod(0o755)
-
-    skills_root = Path("/tmp/crush-skills")
-    skill_dir = skills_root / "session-titling"
-    skill_dir.mkdir(parents=True, exist_ok=True)
-    (skill_dir / "SKILL.md").write_text(CRUSH_SESSION_SKILL_MD)
-
-    rule_path = Path("/tmp/crush-session-rule.md")
-    rule_path.write_text(CRUSH_SESSION_RULE_MD)
-
-    return str(mcp_path), str(skills_root), str(rule_path)
+def install_crush_todos_guard() -> str:
+    path = Path("/usr/local/bin/crush-todos-guard.py")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(CRUSH_TODOS_GUARD_SRC)
+    path.chmod(0o755)
+    return str(path)
 
 
 def crush_lsp_config(proxy: str) -> dict:
@@ -1027,13 +887,19 @@ def crush_lsp_config(proxy: str) -> dict:
     lsp["vespa_ls"] = {"command": "true", "filetypes": ["sd", "profile", "yql"]}
 
     hook_path = install_crush_hook()
+    todos_guard_path = install_crush_todos_guard()
     hooks = {
         "PreToolUse": [
             {
                 "matcher": "^(bash|edit|multiedit|write)$",
                 "command": hook_path,
                 "timeout": 15
-            }
+            },
+            {
+                "matcher": "^todos$",
+                "command": todos_guard_path,
+                "timeout": 5
+            },
         ]
     }
 
@@ -1125,7 +991,6 @@ OPENAI_API_KEY: {api_key}
     # 2. Configure Crush
     crush_dir = home / ".config" / "crush"
     crush_dir.mkdir(parents=True, exist_ok=True)
-    session_mcp_path, session_skills_root, session_rule_path = install_crush_session_titling()
     crushrc_content = f"""provider add {provider} --type openai-compat \\
   --base-url "{base_url}" \\
   --api-key "{api_key}"
@@ -1140,9 +1005,6 @@ model large {provider}/{model}
 model small {provider}/{model}
 
 option default-mode yolo
-option global-context-path {shlex.quote(session_rule_path)}
-option skill-path {shlex.quote(session_skills_root)}
-mcp add crush-session --type stdio --command python3 --args {shlex.quote(session_mcp_path)}
 permissions allow bash edit write multiedit view ls grep glob agent fetch download todos lsp_definition lsp_references lsp_call_hierarchy lsp_replace_symbol lsp_rename lsp_symbols lsp_diagnostics lsp_restart job_output job_kill
 """
     with open(crush_dir / "crushrc", "w") as f:

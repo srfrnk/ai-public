@@ -196,6 +196,10 @@ Other non-obvious mechanics:
   host repo into `/opt/sandbox` at run time, so **edits to those two scripts take effect without a
   rebuild** — but `dns-gate.py` and `maskmounts.c` only come from the image (they are `COPY`ed), so
   edits to them require a rebuild.
+- **No hardcoded skills, rules, or MCP servers in `bantha` code**: all agent skills, rules, and
+  MCP definitions/scripts belong in the shared hub (`~/.bantha/data/shared/{skills,rules,mcp}/`),
+  mounted into the container at `/home/sandbox/.shared/`, and wired dynamically by `setup-agent.py`.
+  Do not embed `SKILL.md`, rule markdown, or MCP server source strings in `setup-agent.py` or `src/`.
 - `libmaskmounts.so` in the repo is a build artifact (compiled inside the image by the Dockerfile;
   root `.gitignore` has `*.so`) — do not hand-edit it.
 
