@@ -1,5 +1,6 @@
 import { spawn, ChildProcess } from 'child_process';
 import * as fs from 'fs';
+import * as net from 'net';
 import * as path from 'path';
 import * as os from 'os';
 import { LoadedSandboxConfig, ServiceDefinition } from '../config/loader';
@@ -18,6 +19,29 @@ export interface ActiveGateway {
 }
 
 export const INFERENCE_GATEWAY_PORT = 18080;
+
+function isPortAvailable(port: number, host = '0.0.0.0'): Promise<boolean> {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.unref();
+    server.once('error', () => resolve(false));
+    server.once('listening', () => {
+      server.close(() => resolve(true));
+    });
+    server.listen(port, host);
+  });
+}
+
+async function allocateFreePort(startPort: number, reserved: Set<number>): Promise<number> {
+  for (let port = startPort; port < startPort + 1000; port++) {
+    if (reserved.has(port)) continue;
+    if (await isPortAvailable(port)) {
+      reserved.add(port);
+      return port;
+    }
+  }
+  throw new Error(`No free gateway port available starting at ${startPort}`);
+}
 
 /**
  * Builds the effective service definitions for the gateway.
@@ -103,11 +127,13 @@ export async function startServiceGateway(
     return undefined;
   }
 
-  // Allocate proxy ports starting at INFERENCE_GATEWAY_PORT for the unified gateway
+  // Allocate free proxy ports starting at INFERENCE_GATEWAY_PORT for the unified gateway
+  const reservedPorts = new Set<number>();
   let nextPort = INFERENCE_GATEWAY_PORT;
   for (const s of services) {
     const origPort = s.listen_port;
-    const proxyPort = nextPort++;
+    const proxyPort = await allocateFreePort(nextPort, reservedPorts);
+    nextPort = proxyPort + 1;
 
     activeServices.push({
       name: s.name,

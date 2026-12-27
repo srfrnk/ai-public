@@ -89,6 +89,13 @@ class X11ClipboardServer:
         self._sock: Optional[socket.socket] = None
         self._accept_thread: Optional[threading.Thread] = None
         self._stopped = threading.Event()
+        self._owners_lock = threading.Lock()
+        # sel_name -> (owner_conn, owner_win)
+        self._selection_owners: dict[str, tuple[socket.socket, int]] = {}
+        # (win, prop) -> (type_atom, fmt, bytes) shared across connections for ICCCM ChangeProperty
+        self._shared_props: dict[tuple[int, int], tuple[int, int, bytes]] = {}
+        # win -> conn for routing SendEvent(SelectionNotify) back to requestor
+        self._window_conns: dict[int, socket.socket] = {}
 
     @property
     def display_num(self) -> int:
@@ -221,8 +228,44 @@ class X11ClipboardServer:
                 if payload is None:
                     break
 
-                if op in (1, 2, 4):
-                    # CreateWindow, ChangeWindowAttributes, DestroyWindow: no-op
+                if op == 1:
+                    # CreateWindow: record window -> conn for ICCCM SendEvent routing
+                    if len(payload) >= 4:
+                        (wid,) = struct.unpack("<I", payload[:4])
+                        with self._owners_lock:
+                            self._window_conns[wid] = conn
+                    continue
+                elif op in (2, 4):
+                    # ChangeWindowAttributes, DestroyWindow: no-op
+                    if op == 4 and len(payload) >= 4:
+                        (wid,) = struct.unpack("<I", payload[:4])
+                        with self._owners_lock:
+                            self._window_conns.pop(wid, None)
+                    continue
+                elif op == 18:
+                    # ChangeProperty: store property in shared_props for ICCCM transfer
+                    if len(payload) >= 20:
+                        win, prop, t_atom, fmt, _, _, _, n_units = struct.unpack("<IIIBBBB I", payload[:20])
+                        byte_len = n_units * (fmt // 8) if fmt in (8, 16, 32) else 0
+                        data = payload[20 : 20 + byte_len]
+                        with self._owners_lock:
+                            self._shared_props[(win, prop)] = (t_atom, fmt, data)
+                            while len(self._shared_props) > MAX_STORED_PROPERTIES:
+                                oldest_key = next(iter(self._shared_props))
+                                self._shared_props.pop(oldest_key, None)
+                    continue
+                elif op == 25:
+                    # SendEvent: forward 32-byte event to destination window's connection
+                    if len(payload) >= 40:
+                        dest_win = struct.unpack("<I", payload[:4])[0]
+                        ev_bytes = payload[8:40]
+                        with self._owners_lock:
+                            dest_conn = self._window_conns.get(dest_win)
+                        if dest_conn is not None:
+                            try:
+                                dest_conn.sendall(ev_bytes)
+                            except OSError:
+                                pass
                     continue
                 elif op == 19:
                     # DeleteProperty
@@ -264,9 +307,25 @@ class X11ClipboardServer:
                 elif op == 98:
                     # QueryExtension -> present = 0
                     conn.sendall(struct.pack("<BBHIBBBB", 1, 0, seq, 0, 0, 0, 0, 0) + (b"\x00" * 20))
+                elif op == 22:
+                    # SetSelectionOwner: record in-container selection owner (never writes to host clipboard)
+                    if len(payload) >= 8:
+                        owner_win, selection = struct.unpack("<II", payload[:8])
+                        sel_name = rev_atoms.get(selection, "")
+                        if sel_name:
+                            with self._owners_lock:
+                                if owner_win == 0:
+                                    self._selection_owners.pop(sel_name, None)
+                                else:
+                                    self._selection_owners[sel_name] = (conn, owner_win)
                 elif op == 23:
-                    # GetSelectionOwner -> synthetic selection owner window 99
-                    conn.sendall(struct.pack("<BBHII", 1, 0, seq, 0, 99) + (b"\x00" * 20))
+                    # GetSelectionOwner -> in-container owner if set, else synthetic window 99
+                    selection = struct.unpack("<I", payload[:4])[0] if len(payload) >= 4 else 0
+                    sel_name = rev_atoms.get(selection, "")
+                    with self._owners_lock:
+                        entry = self._selection_owners.get(sel_name)
+                        owner = entry[1] if entry is not None else 99
+                    conn.sendall(struct.pack("<BBHII", 1, 0, seq, 0, owner) + (b"\x00" * 20))
                 elif op == 24:
                     # ConvertSelection
                     if len(payload) < 20:
@@ -277,17 +336,33 @@ class X11ClipboardServer:
                     out_prop = 0
 
                     if prop != 0 and sel_name in ("CLIPBOARD", "PRIMARY"):
-                        if target_name == "TARGETS":
-                            val = struct.pack("<II", atoms["TARGETS"], atoms["image/png"])
-                            props.pop((requestor, prop), None)
-                            props[(requestor, prop)] = (atoms["ATOM"], 32, val)
-                            out_prop = prop
-                        elif target_name == "image/png":
+                        with self._owners_lock:
+                            owner_entry = self._selection_owners.get(sel_name)
+                        if target_name == "image/png":
                             png = self.image_provider()
                             if png and len(png) <= DEFAULT_MAX_BYTES and png.startswith(PNG_MAGIC):
                                 props.pop((requestor, prop), None)
                                 props[(requestor, prop)] = (target, 8, png)
                                 out_prop = prop
+                        elif owner_entry is not None and owner_entry[0] is not conn:
+                            # Forward SelectionRequest (event 30) to the in-container owner
+                            owner_conn, owner_win = owner_entry
+                            req_ev = (
+                                struct.pack("<BBHIIIIII", 30, 0, 0, ts, owner_win, requestor, selection, target, prop)
+                                + (b"\x00" * 4)
+                            )
+                            try:
+                                owner_conn.sendall(req_ev)
+                                continue
+                            except OSError:
+                                with self._owners_lock:
+                                    if self._selection_owners.get(sel_name) == owner_entry:
+                                        self._selection_owners.pop(sel_name, None)
+                        elif target_name == "TARGETS":
+                            val = struct.pack("<II", atoms["TARGETS"], atoms["image/png"])
+                            props.pop((requestor, prop), None)
+                            props[(requestor, prop)] = (atoms["ATOM"], 32, val)
+                            out_prop = prop
                         while len(props) > MAX_STORED_PROPERTIES:
                             oldest_key = next(iter(props))
                             props.pop(oldest_key, None)
@@ -302,11 +377,17 @@ class X11ClipboardServer:
                     if len(payload) < 20:
                         break
                     win, prop, _, long_off, long_len = struct.unpack("<IIIII", payload[:20])
-                    if (win, prop) not in props:
+                    prop_val = props.get((win, prop))
+                    from_shared = False
+                    if prop_val is None:
+                        with self._owners_lock:
+                            prop_val = self._shared_props.get((win, prop))
+                        from_shared = prop_val is not None
+                    if prop_val is None:
                         reply = struct.pack("<BBHIIII", 1, 0, seq, 0, 0, 0, 0) + (b"\x00" * 12)
                         conn.sendall(reply)
                         continue
-                    t_atom, fmt, val = props[(win, prop)]
+                    t_atom, fmt, val = prop_val
                     start = min(len(val), long_off * 4)
                     max_read = long_len * 4
                     end = min(len(val), start + max_read)
@@ -321,7 +402,11 @@ class X11ClipboardServer:
                     )
                     conn.sendall(reply)
                     if data1 and rem == 0:
-                        props.pop((win, prop), None)
+                        if from_shared:
+                            with self._owners_lock:
+                                self._shared_props.pop((win, prop), None)
+                        else:
+                            props.pop((win, prop), None)
                 else:
                     # Reject all other opcodes with X11 BadRequest (error_code = 1)
                     err = struct.pack("<BBHIHB", 0, 1, seq, 0, 0, op) + (b"\x00" * 21)
@@ -329,6 +414,11 @@ class X11ClipboardServer:
         except OSError:
             pass
         finally:
+            with self._owners_lock:
+                for k in [k for k, v in self._selection_owners.items() if v[0] is conn]:
+                    self._selection_owners.pop(k, None)
+                for w in [w for w, c in self._window_conns.items() if c is conn]:
+                    self._window_conns.pop(w, None)
             try:
                 conn.close()
             except OSError:

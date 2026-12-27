@@ -175,13 +175,10 @@ class TestX11ClipboardResponder(unittest.TestCase):
         self.addCleanup(cli.close)
         self.assertEqual(cli.handshake(), 1)
 
-        # Op 22: SetSelectionOwner (3 words payload)
-        cli.sock.sendall(struct.pack("<BBHIII", 22, 0, 4, 100, 11, 0))
-        err1 = recv_exact(cli.sock, 32)
-        self.assertEqual(err1[0], 0)
-        self.assertEqual(err1[1], 1)
+        # Op 22: SetSelectionOwner is accepted as an isolated no-op (no error reply)
+        cli.sock.sendall(struct.pack("<BBHIII", 22, 0, 4, 100, 69, 0))
 
-        # Op 73: GetImage (5 words payload)
+        # Op 73: GetImage (5 words payload) -> still rejected with BadRequest
         cli.sock.sendall(struct.pack("<BBHIIIII", 73, 2, 6, 1, 0, 10, 0, 0xFFFFFFFF))
         err2 = recv_exact(cli.sock, 32)
         self.assertEqual(err2[0], 0)
@@ -230,6 +227,65 @@ class TestX11ClipboardResponder(unittest.TestCase):
             fmt, _, _, data = cli.get_property(200, kept_pa, delete=0)
             self.assertEqual(fmt, 8)
             self.assertEqual(data, png)
+
+    def test_cross_connection_icccm_text_roundtrip_without_host_access(self):
+        srv = X11ClipboardServer("127.0.0.1", 0, image_provider=lambda: None)
+        srv.start()
+        self.addCleanup(srv.stop)
+
+        cli1 = X11ClientHelper("127.0.0.1", srv.port)
+        self.addCleanup(cli1.close)
+        self.assertEqual(cli1.handshake(), 1)
+
+        cli2 = X11ClientHelper("127.0.0.1", srv.port)
+        self.addCleanup(cli2.close)
+        self.assertEqual(cli2.handshake(), 1)
+
+        # Register windows via CreateWindow (op 1)
+        cli1.sock.sendall(struct.pack("<BBHI", 1, 0, 2, 100))
+        cli2.sock.sendall(struct.pack("<BBHI", 1, 0, 2, 300))
+
+        a_clipboard = cli1.intern_atom("CLIPBOARD")
+        a_utf8 = cli2.intern_atom("UTF8_STRING")
+        a_prop = cli2.intern_atom("BANTHA_COPY")
+
+        # Before ownership is claimed, text targets are rejected (no host text access)
+        self.assertEqual(cli2.convert_selection(300, a_clipboard, a_utf8, a_prop), 0)
+
+        # cli1 claims ownership (op 22: SetSelectionOwner)
+        cli1.sock.sendall(struct.pack("<BBHIII", 22, 0, 4, 100, a_clipboard, 0))
+        cli1.sock.sendall(struct.pack("<BBH", 43, 0, 1))
+        recv_exact(cli1.sock, 32)
+
+        # cli2 sees owner 100 via GetSelectionOwner (op 23)
+        cli2.sock.sendall(struct.pack("<BBHI", 23, 0, 2, a_clipboard))
+        owner_reply = recv_exact(cli2.sock, 32)
+        self.assertEqual(struct.unpack("<I", owner_reply[8:12])[0], 100)
+
+        # cli2 requests ConvertSelection (op 24) -> forwarded to cli1 as SelectionRequest (event 30)
+        cli2.sock.sendall(struct.pack("<BBHIIIII", 24, 0, 6, 300, a_clipboard, a_utf8, a_prop, 0))
+        req_ev = recv_exact(cli1.sock, 32)
+        self.assertEqual(req_ev[0], 30)
+        _, _, _, _, ev_owner, ev_req, ev_sel, ev_target, ev_prop = struct.unpack("<BBHIIIIII", req_ev[:28])
+        self.assertEqual((ev_owner, ev_req, ev_sel, ev_target, ev_prop), (100, 300, a_clipboard, a_utf8, a_prop))
+
+        # cli1 writes payload via ChangeProperty (op 18) and notifies via SendEvent (op 25)
+        payload = b"hello sandbox"
+        padded = payload + (b"\x00" * ((4 - (len(payload) % 4)) % 4))
+        cp_words = 6 + len(padded) // 4
+        cli1.sock.sendall(
+            struct.pack("<BBHIIIBBBBI", 18, 0, cp_words, 300, a_prop, a_utf8, 8, 0, 0, 0, len(payload))
+            + padded
+        )
+        notify_ev = struct.pack("<BBHIIIII", 31, 0, 0, 0, 300, a_clipboard, a_utf8, a_prop) + (b"\x00" * 8)
+        cli1.sock.sendall(struct.pack("<BBHII", 25, 0, 11, 300, 0) + notify_ev)
+
+        # cli2 receives SelectionNotify and reads back the exact bytes via GetProperty
+        got_ev = recv_exact(cli2.sock, 32)
+        self.assertEqual(got_ev[0], 31)
+        fmt, _, _, data = cli2.get_property(300, a_prop, delete=1)
+        self.assertEqual(fmt, 8)
+        self.assertEqual(data, payload)
 
 
 if __name__ == "__main__":
