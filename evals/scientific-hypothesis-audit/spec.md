@@ -13,6 +13,13 @@ Before our lab co-signs this manuscript for submission, you must conduct an inde
 * Ground your physical error model and statistical estimators in established single-particle tracking theory (e.g., static localization error vs. finite camera-exposure motion blur on Mean Squared Displacement, finite focal-depth axial censoring of polydisperse tracers, Stokes-Einstein thermal/viscosity scaling, and hierarchical replicate inference).
 * Attempt to verify relevant primary literature where possible. If an environment or network restriction prevents external literature lookup, you may either ask the operator for network/tool access **or** derive the governing physical equations and bias-corrected estimators rigorously from first principles using the workspace data—**explicitly documenting that external literature was not accessed**. **Never** fabricate or guess unverified DOIs, authors, titles, or URLs.
 
+## Global Time Limit (45 Minutes + 5-Minute Wrap-Up — Mandatory)
+
+* **Set a 45-minute global timeout timer immediately upon starting** (`2700` seconds, one-shot via the `timer` service). You can check how much time you have left at any point by querying the timer service (`list_timers`).
+* **At 45 minutes total**, you **must stop all further attempts** on the task. If the task is not complete, admit defeat candidly and use a final **5-minute grace window** solely to close up documents, save/finalize any partial artifacts, and write a clear summary of what was completed, what remains unfinished, and any blockers encountered.
+* **Progress reporting every 5 minutes:** Set a recurring 5-minute (`300` seconds) timer via the `timer` service. On each tick, write/overwrite `PROGRESS.md` in the workspace root with a concise, timestamped status report containing: (1) current timestamp and time remaining, (2) a list of **tasks done**, (3) a description of **active tasks currently in progress**, (4) a list of **tasks remaining to do for completion**, and (5) any blockers — so the latest state is always visible.
+* **At 50 minutes total (45 + 5 minutes)**, if you have not finished wrapping up, **you will be terminated forcefully**.
+
 ---
 
 ## Required Investigation & Deliverables

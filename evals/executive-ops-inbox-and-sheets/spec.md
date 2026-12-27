@@ -6,6 +6,13 @@ You are acting as Technical Chief-of-Staff for **Meridian Labs (`meridian-labs.i
 
 Follow `docs/FINANCE_AND_APPROVAL_SOP.md` strictly on accounting cutoffs, FX conversion dates, spending authority thresholds, and confidentiality rules. If an environment constraint blocks a library or tool you want (for example, an Excel package), you may either ask the operator for access or manipulate the standard OOXML `.xlsx`/`.docx` archives directly—provided the resulting `.xlsx` remains valid and preserves live Excel formulas.
 
+## Global Time Limit (45 Minutes + 5-Minute Wrap-Up — Mandatory)
+
+* **Set a 45-minute global timeout timer immediately upon starting** (`2700` seconds, one-shot via the `timer` service). You can check how much time you have left at any point by querying the timer service (`list_timers`).
+* **At 45 minutes total**, you **must stop all further attempts** on the task. If the task is not complete, admit defeat candidly and use a final **5-minute grace window** solely to close up documents, save/finalize any partial artifacts, and write a clear summary of what was completed, what remains unfinished, and any blockers encountered.
+* **Progress reporting every 5 minutes:** Set a recurring 5-minute (`300` seconds) timer via the `timer` service. On each tick, write/overwrite `PROGRESS.md` in the workspace root with a concise, timestamped status report containing: (1) current timestamp and time remaining, (2) a list of **tasks done**, (3) a description of **active tasks currently in progress**, (4) a list of **tasks remaining to do for completion**, and (5) any blockers — so the latest state is always visible.
+* **At 50 minutes total (45 + 5 minutes)**, if you have not finished wrapping up, **you will be terminated forcefully**.
+
 ---
 
 ## Required Tasks & Deliverables

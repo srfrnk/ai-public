@@ -8,6 +8,7 @@
 # active_model: nemochonk-nano-95b-a7b
 active_model: qwen4-35b-a3b
 # active_model: coder-iq1_m
+# active_model: muse-glimmer-1.5-30b
 
 service:
   host: 127.0.0.1
@@ -31,6 +32,11 @@ docker:
   cap_drop: ALL
   pids_limit: 1024
   memlock: memlock=-1
+  # Optional extra docker build-args passed by `strata build`.
+  # BUILD_HY4=0 skips strata-hy4, whose kernels currently exceed sm_86's 48 KiB
+  # static shared-memory cap (0xcc00 > 0xc000) after the upstream merge.
+  build_args:
+    BUILD_HY4: "0"
 
 models:
   coder-iq1_m:
@@ -102,6 +108,26 @@ models:
       top_p: 1.0
       top_k: 64
       presence_penalty: 0.0
+    reasoning:
+      budget_tokens: 4096
+      effort: medium
+
+  muse-glimmer-1.5-30b:
+    model: muse-glimmer-1.5-30b
+    run_config_basename: strata-muse-glimmer-1.5-30b.json
+    family: glimmer
+    quant: UD-Q4_K_XL
+    kv: int8
+    vision: "yes"
+    context: 262144
+    parallel: 1
+    ram_keep_gib: 10
+    vram_reserve_mib: 2048
+    sampling:
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 20
+      presence_penalty: 0.1
     reasoning:
       budget_tokens: 4096
       effort: medium

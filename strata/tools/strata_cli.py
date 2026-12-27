@@ -481,24 +481,26 @@ def http_status(path, timeout_s=2):
 
 def enable_api_monitor():
     """api_monitor=true in the run config on the strata-data volume; the server reads it when it starts."""
-    script = f"""
-if [ ! -f {CONFIG_IN_VOLUME} ]; then echo MISSING; exit 1; fi
-apk add --no-cache jq >/dev/null 2>&1
-jq '.api_monitor = true' {CONFIG_IN_VOLUME} > /tmp/monitor_on.json || exit 1
-mv /tmp/monitor_on.json {CONFIG_IN_VOLUME}
-"""
+    py_script = (
+        "import json, os, sys; "
+        f"p = {CONFIG_IN_VOLUME!r}; "
+        "sys.exit(1) if not os.path.isfile(p) else None; "
+        "d = json.load(open(p)); d['api_monitor'] = True; "
+        "tmp = p + '.tmp'; json.dump(d, open(tmp, 'w'), indent=2); os.replace(tmp, p)"
+    )
     try:
         subprocess.check_call(
             [
                 "docker",
                 "run",
                 "--rm",
+                "--entrypoint",
+                "/opt/strata/terminal/python/bin/python3",
                 "-v",
                 f"{DATA_VOLUME}:/data",
-                "alpine",
-                "sh",
+                IMAGE_NAME,
                 "-c",
-                script,
+                py_script,
             ],
             text=True,
         )
@@ -591,8 +593,10 @@ def cmd_build(args):
         f"STRATA_COMMIT={commit}",
         "--build-arg",
         f"CUDA_ARCHITECTURES={arch}",
-        str(STRATA_DIR),
     ]
+    for k, v in (_YAML_CONFIG["docker"].get("build_args") or {}).items():
+        cmd.extend(["--build-arg", f"{k}={v}"])
+    cmd.append(str(STRATA_DIR))
     return subprocess.call(cmd)
 
 
@@ -679,10 +683,16 @@ def cmd_start(args):
         cmd.extend(["-e", "API_KEY=none"])
     if SAFE_RAM_STRATA_SET:
         cmd.extend(["-e", f"STRATA_SET={SAFE_RAM_STRATA_SET}"])
-    if ENGINE_FAMILY == "nemochonk":
-        # Use the official signed ncx engine download (persisted in a volume) instead of
-        # the PR binary baked into /opt/strata/components/shapes/nemochonk.
-        cmd.extend(["-v", "strata-nemochonk-engine:/opt/strata/components/shapes/nemochonk"])
+    shape_engine_volumes = {
+        # Persist downloaded shape engines in named volumes so `--rm` does not wipe them
+        # and subsequent starts work offline without re-fetching from github.com.
+        "nemochonk": ("strata-nemochonk-engine", "/opt/strata/components/shapes/nemochonk"),
+        "qwen4-35b-a3b": ("strata-q4-lite-engine", "/opt/strata/components/shapes/q4_lite"),
+        "glimmer": ("strata-glimmer-engine", "/opt/strata/components/shapes/glimmer"),
+    }
+    if ENGINE_FAMILY in shape_engine_volumes:
+        vol_name, container_path = shape_engine_volumes[ENGINE_FAMILY]
+        cmd.extend(["-v", f"{vol_name}:{container_path}"])
     for k, v in EXTRA_ENV.items():
         cmd.extend(["-e", f"{k}={v}"])
     cmd.extend([

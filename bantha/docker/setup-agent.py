@@ -293,6 +293,7 @@ CRUSH_LSP_SERVERS = [
     ("sql", "sqls", ""),
     ("tinymist", "tinymist", ""),
     ("texlab", "texlab", ""),
+    ("lean", "lake", "serve"),
 ]
 
 
@@ -316,6 +317,7 @@ CRUSH_LSP_META = {
     "toml": (["toml"], ["pyproject.toml", "taplo.toml", ".taplo.toml", ".git"]),
     "sql": (["sql", "mysql"], ["config.yml", ".git"]),
     "tinymist": (["typst", "typ"], [".git"]),
+    "lean": (["lean"], ["lakefile.lean", "lakefile.toml", "lean-toolchain", ".git"]),
     "texlab": (["tex", "plaintex", "bib", "latex"], [".git", ".latexmkrc", "latexmkrc", ".texlabroot", "texlabroot", "Tectonic.toml"]),
 }
 TS_PATH = "/usr/local/lib/node_modules/typescript/lib/tsserver.js"
@@ -852,15 +854,36 @@ if __name__ == "__main__":
 '''
 
 
-def install_crush_todos_guard() -> str:
+def install_crush_todos_guard(home: Path) -> str:
     path = Path("/usr/local/bin/crush-todos-guard.py")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(CRUSH_TODOS_GUARD_SRC)
-    path.chmod(0o755)
-    return str(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(CRUSH_TODOS_GUARD_SRC)
+        path.chmod(0o755)
+        return str(path)
+    except PermissionError:
+        fallback = home / ".local" / "bin" / "crush-todos-guard.py"
+        fallback.parent.mkdir(parents=True, exist_ok=True)
+        fallback.write_text(CRUSH_TODOS_GUARD_SRC)
+        fallback.chmod(0o755)
+        return str(fallback)
 
 
-def crush_lsp_config(proxy: str) -> dict:
+def load_crush_hub_hooks(home: Path) -> dict:
+    """Load optional Crush hook definitions from the shared hub (~/.shared/hooks/crush.json)."""
+    hooks_file = home / ".shared" / "hooks" / "crush.json"
+    if not hooks_file.is_file():
+        return {}
+    try:
+        data = json.loads(hooks_file.read_text())
+        if isinstance(data, dict):
+            return {k: v for k, v in data.items() if isinstance(v, list)}
+    except Exception:
+        pass
+    return {}
+
+
+def crush_lsp_config(proxy: str, home: Path) -> dict:
     """crush.json `lsp` and `hooks` section."""
     lsp = {}
     for lang, command, args in CRUSH_LSP_SERVERS:
@@ -887,7 +910,7 @@ def crush_lsp_config(proxy: str) -> dict:
     lsp["vespa_ls"] = {"command": "true", "filetypes": ["sd", "profile", "yql"]}
 
     hook_path = install_crush_hook()
-    todos_guard_path = install_crush_todos_guard()
+    todos_guard_path = install_crush_todos_guard(home)
     hooks = {
         "PreToolUse": [
             {
@@ -900,8 +923,10 @@ def crush_lsp_config(proxy: str) -> dict:
                 "command": todos_guard_path,
                 "timeout": 5
             },
-        ]
+        ],
     }
+    for event, entries in load_crush_hub_hooks(home).items():
+        hooks.setdefault(event, []).extend(entries)
 
     return {"$schema": "https://charm.land/crush.json", "lsp": lsp, "hooks": hooks}
 
@@ -1010,7 +1035,7 @@ permissions allow bash edit write multiedit view ls grep glob agent fetch downlo
     with open(crush_dir / "crushrc", "w") as f:
         f.write(crushrc_content + crush_hub_wiring(home, hub_servers))
     with open(crush_dir / "crush.json", "w") as f:
-        json.dump(crush_lsp_config(install_lsp_proxy(home)), f, indent=2)
+        json.dump(crush_lsp_config(install_lsp_proxy(home), home), f, indent=2)
 
     # 3. Configure Pi
     pi_dir = home / ".pi" / "agent"

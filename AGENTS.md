@@ -97,6 +97,16 @@ tools/strata_cli.py completion install    # appends completions to ~/.bashrc and
 - `templates/*.template` are **unreferenced by the CLI** (grep confirms no consumer); they are
   hand-rendered reference snippets (shell-style `${VAR}` placeholders) for pointing crush/goose/pi
   at Strata.
+- **Offline-first imperative (hard requirement)**: Strata MUST be completely decoupled from the
+  internet for all models and modes after the image is built or a model is first downloaded.
+  - Every model's required engine/shape binary MUST be baked into the `strata` image
+    (`/opt/strata/components/shapes/<shape>/`) in `Dockerfile.src` **and/or** persisted in a named
+    Docker volume mounted by `strata_cli.py` (never left in an ephemeral `--rm` container layer).
+  - Never add runtime package installs or network fetches (`apk add`, `pip install`, `curl`, GitHub
+    update checks, etc.) in `strata_cli.py` or helper containers; use the bundled Python/tools inside
+    the local `strata` image.
+  - When adding any new model profile to `config/strata.yaml`, ensure its shape engine is both built
+    into `Dockerfile.src` and mapped to a persistent volume in `strata_cli.py`.
 
 ### `transcribe/` — Python pipeline (Whisper + Nemotron-3.5 + Ollama)
 
@@ -196,10 +206,15 @@ Other non-obvious mechanics:
   host repo into `/opt/sandbox` at run time, so **edits to those two scripts take effect without a
   rebuild** — but `dns-gate.py` and `maskmounts.c` only come from the image (they are `COPY`ed), so
   edits to them require a rebuild.
-- **No hardcoded skills, rules, or MCP servers in `bantha` code**: all agent skills, rules, and
-  MCP definitions/scripts belong in the shared hub (`~/.bantha/data/shared/{skills,rules,mcp}/`),
-  mounted into the container at `/home/sandbox/.shared/`, and wired dynamically by `setup-agent.py`.
-  Do not embed `SKILL.md`, rule markdown, or MCP server source strings in `setup-agent.py` or `src/`.
+- **Strict separation between `bantha` code and `~/.bantha` config/hub (hard imperative)**:
+  `bantha` repo code (`bantha/src/`, `bantha/docker/setup-agent.py`, etc.) MUST remain completely
+  decoupled from user config folders (`~/.bantha/*.yaml`) and shared hub assets/logic
+  (`~/.bantha/data/shared/{skills,rules,mcp,hooks}/`, mounted at `/home/sandbox/.shared/`).
+  - Never hardcode, embed, or reference specific user skills, rules, MCP servers, or user hooks
+    (e.g., `session-titling`, `crush-session-mcp.py`) inside `setup-agent.py` or `src/`.
+  - `setup-agent.py` may only discover and wire hub assets generically (e.g., `skills/`,
+    `rules/AGENTS.md`, `mcp/servers.json`, `hooks/crush.json`). All agent-specific behavior,
+    prompts, MCP scripts, and hooks that depend on hub assets belong in `~/.bantha/data/shared/`.
 - `libmaskmounts.so` in the repo is a build artifact (compiled inside the image by the Dockerfile;
   root `.gitignore` has `*.so`) — do not hand-edit it.
 

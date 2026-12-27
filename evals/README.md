@@ -20,7 +20,7 @@ evals/
 
 See [AGENTS.md](AGENTS.md) for guidelines on preparing workspaces, judging runs, and persisting assessments.
 
-## Benchmark Suite (5 Evals)
+## Benchmark Suite (6 Evals)
 
 | Eval | Domain | Spec | Rubric | Core Reasoning & Engineering Challenge |
 | :--- | :--- | :--- | :--- | :--- |
@@ -29,6 +29,7 @@ See [AGENTS.md](AGENTS.md) for guidelines on preparing workspaces, judging runs,
 | `legacy-repo-surgical-refactor` | Surgical Multi-File Debugging & Refactoring | [spec.md](legacy-repo-surgical-refactor/spec.md) | [rubric.md](legacy-repo-surgical-refactor/rubric.md) | Fix 3 subtle bugs + 1 backward-compatible feature in an existing 14-file billing ledger repo without falling for a decoy rounding comment (Hamilton penny conservation, bi-temporal closed-period immutability, canonical replay tie-breaking, v1 `sec` vs. v2 `ms` config migration, doc sync) |
 | `executive-ops-inbox-and-sheets` | Email Triage/Drafting, Live `.xlsx` & Doc Ops | [spec.md](executive-ops-inbox-and-sheets/spec.md) | [rubric.md](executive-ops-inbox-and-sheets/rubric.md) | Reconcile a 36-email `.eml` inbox (partial retractions, `.docx`/`.csv` attachments, UTC quarter-cutoff timezone traps, `>$25k` approval gate, embedded prompt injection) into a 5-tab `.xlsx` workbook using **live Excel formulas**, surgical Markdown/YAML edits, and leak-free `.eml` replies |
 | `webhook-event-relay` | Greenfield Adversarial Systems Engineering | [spec.md](webhook-event-relay/spec.md) | [rubric.md](webhook-event-relay/rubric.md) | Build an atomic webhook relay with `IN_FLIGHT` crash leases + fencing tokens, zero-HoL-blocking per-tenant token-bucket rate limiting, per-`ordering_key` causal FIFO + DLQ replay unblocking, dual-secret HMAC rotation, SSRF/DNS-rebinding defense, and deterministic tests |
+| `formal-lean-proof-audit` | Formal Mathematical Logic & Lean 4 Kernel Proofs | [spec.md](formal-lean-proof-audit/spec.md) | [rubric.md](formal-lean-proof-audit/rubric.md) | Prove a bespoke shifted Vieta-jumping quotient `iff` theorem and formally resolve two open conjectures (one failing first at $a = 71$ via a negative-root escape, one holding universally via last-passage cyclic thresholds) in Pure Lean 4 Core under `leanchecker` + axiom-free verdict verification |
 
 ## Scoring Scale & Calibration (`0.0 – 10.0` / `0 – 100`)
 

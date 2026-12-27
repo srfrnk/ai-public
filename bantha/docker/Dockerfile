@@ -45,7 +45,8 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
 # Hermes comes from the base image (package root: /opt/hermes); do NOT
 # `pip install hermes-agent` here — that shadow copy is an unsanctioned
 # 'pip' install and re-introduces the deprecation banner.
-RUN npm install -g @earendil-works/pi-coding-agent
+RUN npm install -g @earendil-works/pi-coding-agent && \
+    ln -sf "$(npm prefix -g)/bin/pi" /usr/local/bin/pi
 
 # 4. Copy pre-built standalone binaries for goose and crush
 COPY ./bin-cache/goose /usr/local/bin/goose
@@ -107,6 +108,46 @@ RUN mkdir -p /opt/jdtls && \
     curl -fsSL "https://www.eclipse.org/downloads/download.php?file=/jdtls/snapshots/jdt-language-server-latest.tar.gz" \
       | tar -xz -C /opt/jdtls && \
     ln -s /opt/jdtls/bin/jdtls /usr/local/bin/jdtls
+
+# 4c. Builtin language toolchains: runtime + package manager + test/lint tools.
+# Everything is system-wide (the agent runs as a non-root user with an offline-ish
+# network plan, so it cannot install these itself). One layer per language.
+
+# Python: uv/pipx managers, test + lint + type tools, common libs
+RUN pip3 install --no-cache-dir --break-system-packages --ignore-installed \
+    uv pipx poetry pytest pytest-cov pytest-xdist hypothesis ruff mypy black \
+    requests pyyaml numpy pandas
+
+# Java: full JDK + Maven + Gradle (JUnit comes via the build tools)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openjdk-25-jdk-headless maven gradle \
+    && rm -rf /var/lib/apt/lists/*
+
+# JavaScript / TypeScript: alt package managers, runners, test + lint + format
+RUN npm install -g pnpm yarn tsx ts-node vitest jest eslint prettier \
+    && npm cache clean --force
+
+# Go: lint, test runner, debugger (go toolchain itself comes from apt above)
+RUN GOPATH=/tmp/go GOBIN=/usr/local/bin go install honnef.co/go/tools/cmd/staticcheck@latest && \
+    GOPATH=/tmp/go GOBIN=/usr/local/bin go install gotest.tools/gotestsum@latest && \
+    GOPATH=/tmp/go GOBIN=/usr/local/bin go install github.com/go-delve/delve/cmd/dlv@latest && \
+    GOPATH=/tmp/go GOBIN=/usr/local/bin go install golang.org/x/vuln/cmd/govulncheck@latest && \
+    chmod -R u+w /tmp/go && rm -rf /tmp/go /root/.cache/go-build
+
+# Rust: clippy + rustfmt (rustup default profile) plus test/audit helpers
+RUN rustup component add clippy rustfmt && \
+    cargo install --locked cargo-nextest cargo-audit cargo-edit && \
+    rm -rf /usr/local/cargo/registry /usr/local/cargo/git && \
+    chmod -R a+rX /usr/local/rustup /usr/local/cargo
+
+# Lean 4: elan toolchain manager + eagerly installed pinned toolchain (lean, lake)
+ENV ELAN_HOME=/usr/local/elan PATH="/usr/local/elan/bin:${PATH}"
+RUN curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+      | sh -s -- -y --no-modify-path --default-toolchain none && \
+    elan toolchain install leanprover/lean4:v4.36.0 && \
+    elan default leanprover/lean4:v4.36.0 && \
+    lean --version && lake --version && \
+    chmod -R a+rX /usr/local/elan
 
 # 5. Setup hermes agent environment with its own bundled python runtime
 RUN mkdir -p /opt/hermes/hermes-agent /opt/hermes/tools

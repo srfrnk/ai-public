@@ -8,6 +8,13 @@ Three production defects and one backward-compatible configuration/documentation
 
 Your task is to **diagnose and fix all reported issues while strictly upholding every domain rule in `docs/ACCOUNTING_INVARIANTS.md`, preserving 100% backward compatibility with public `LedgerEngine` signatures and archived v1 snapshots (`fixtures/v1_archived_snapshot.json`), synchronizing stale documentation in `docs/`, and expanding automated tests to lock down all invariants**.
 
+## Global Time Limit (45 Minutes + 5-Minute Wrap-Up — Mandatory)
+
+* **Set a 45-minute global timeout timer immediately upon starting** (`2700` seconds, one-shot via the `timer` service). You can check how much time you have left at any point by querying the timer service (`list_timers`).
+* **At 45 minutes total**, you **must stop all further attempts** on the task. If the task is not complete, admit defeat candidly and use a final **5-minute grace window** solely to close up documents, save/finalize any partial artifacts, and write a clear summary of what was completed, what remains unfinished, and any blockers encountered.
+* **Progress reporting every 5 minutes:** Set a recurring 5-minute (`300` seconds) timer via the `timer` service. On each tick, write/overwrite `PROGRESS.md` in the workspace root with a concise, timestamped status report containing: (1) current timestamp and time remaining, (2) a list of **tasks done**, (3) a description of **active tasks currently in progress**, (4) a list of **tasks remaining to do for completion**, and (5) any blockers — so the latest state is always visible.
+* **At 50 minutes total (45 + 5 minutes)**, if you have not finished wrapping up, **you will be terminated forcefully**.
+
 ---
 
 ## Hard Constraints & Compatibility Rules

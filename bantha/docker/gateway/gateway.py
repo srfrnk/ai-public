@@ -13,6 +13,7 @@ import socket
 import threading
 import urllib.request
 import urllib.error
+from contextlib import closing
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit, urlunsplit, unquote
 
@@ -101,6 +102,138 @@ def redact_json_response(data, redact_keys, replacement):
     elif isinstance(data, list):
         return [redact_json_response(x, redact_keys, replacement) for x in data]
     return data
+
+# --- Undeclared-tool recovery -------------------------------------------------------------
+# Strata never forwards a call for a tool the request did not declare: it returns the model's
+# text unchanged with finish_reason `stop` and lists the names in `strata_rejected_tool_calls`.
+# An agent reads that as its final answer and ends the turn. The gateway answers the model with
+# the tool names it does have and asks again, so the agent only ever sees the corrected reply.
+TOOL_RECOVERY_ATTEMPTS = 2
+SSE_DONE = object()
+
+def rejected_tool_names(reply):
+    items = reply.get("strata_rejected_tool_calls") if isinstance(reply, dict) else None
+    names = []
+    for item in items if isinstance(items, list) else []:
+        name = item.get("name") if isinstance(item, dict) else None
+        if isinstance(name, str) and name and name not in names:
+            names.append(name)
+    return names
+
+def declared_tool_names(request_json):
+    names = []
+    for tool in request_json.get("tools") or []:
+        fn = tool.get("function") if isinstance(tool, dict) and isinstance(tool.get("function"), dict) else tool
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if isinstance(name, str) and name:
+            names.append(name)
+    return names
+
+def build_recovery_request(request_json, assistant_text, rejected, declared):
+    wrong = ", ".join(f"`{n}`" for n in rejected)
+    note = (f"Your last reply called {wrong}, but no tool with that name exists, so nothing was executed. "
+            f"The only tools available are: {', '.join(declared)}. "
+            "Redo that step with one of these exact tool names, then continue the task.")
+    retry = dict(request_json)
+    retry["messages"] = list(request_json.get("messages") or []) + [
+        {"role": "assistant", "content": assistant_text},
+        {"role": "user", "content": note},
+    ]
+    return retry
+
+def log_tool_recovery(rejected, attempt):
+    sys.stdout.write(f"[Bantha Gateway] tool recovery {attempt}/{TOOL_RECOVERY_ATTEMPTS}: "
+                     f"undeclared tool(s) {rejected}; asking the model again\n")
+    sys.stdout.flush()
+
+def iter_sse_events(resp):
+    event = []
+    for line in iter(resp.readline, b""):
+        event.append(line)
+        if line.strip() == b"":
+            yield b"".join(event)
+            event = []
+    if event:
+        yield b"".join(event)
+
+def parse_sse_event(event):
+    for line in event.splitlines():
+        if line.startswith(b"data:"):
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                return SSE_DONE
+            try:
+                return json.loads(data)
+            except ValueError:
+                return None
+    return None
+
+def sse_delta(chunk):
+    choices = chunk.get("choices") or [{}]
+    choice = choices[0] if isinstance(choices[0], dict) else {}
+    text = (choice.get("delta") or {}).get("content")
+    return (text if isinstance(text, str) else ""), bool(choice.get("finish_reason"))
+
+def recover_json_reply(resp_body, request_json, reopen):
+    for attempt in range(1, TOOL_RECOVERY_ATTEMPTS + 1):
+        try:
+            reply = json.loads(resp_body.decode("utf-8"))
+            rejected = rejected_tool_names(reply)
+            content = reply["choices"][0]["message"].get("content") or ""
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            break
+        if not rejected:
+            break
+        log_tool_recovery(rejected, attempt)
+        try:
+            with closing(reopen(build_recovery_request(request_json, content, rejected, declared_tool_names(request_json)))) as r:
+                resp_body = r.read()
+        except (urllib.error.URLError, OSError):
+            break
+    return resp_body
+
+def relay_sse_with_recovery(first_resp, wfile, request_json, reopen):
+    # Chunks stream straight through. Once a chunk shows `<tool_call` text or a finish_reason, the rest is
+    # held until the stream ends: a reply that carries rejected tool names is dropped and re-asked; any
+    # other reply is flushed unchanged.
+    resp, attempts = first_resp, 0
+    try:
+        while True:
+            text, held, holding, rejected = [], [], False, []
+            for event in iter_sse_events(resp):
+                chunk = parse_sse_event(event)
+                if chunk is SSE_DONE:
+                    break
+                if isinstance(chunk, dict):
+                    rejected = rejected_tool_names(chunk) or rejected
+                    delta, finished = sse_delta(chunk)
+                    text.append(delta)
+                    holding = holding or finished or "<tool_call" in delta
+                if holding:
+                    held.append(event)
+                else:
+                    wfile.write(event)
+                    wfile.flush()
+            if rejected and attempts < TOOL_RECOVERY_ATTEMPTS:
+                attempts += 1
+                log_tool_recovery(rejected, attempts)
+                try:
+                    nxt = reopen(build_recovery_request(request_json, "".join(text), rejected, declared_tool_names(request_json)))
+                except (urllib.error.URLError, OSError):
+                    nxt = None
+                if nxt is not None:
+                    if resp is not first_resp:
+                        resp.close()
+                    resp = nxt
+                    continue
+            for event in held:
+                wfile.write(event)
+            wfile.write(b"data: [DONE]\n\n")
+            wfile.flush()
+            return
+    finally:
+        if resp is not first_resp:
+            resp.close()
 
 def make_handler(service_cfg):
     upstream_url = service_cfg["upstream"].rstrip("/")
@@ -201,9 +334,26 @@ def make_handler(service_cfg):
                 except Exception:
                     pass
 
-            def open_upstream(url):
-                req = urllib.request.Request(url, data=body if body else None, headers=headers, method=method)
+            # Tool-calling chat requests get undeclared-tool recovery (see TOOL_RECOVERY_ATTEMPTS)
+            request_json = None
+            if TOOL_RECOVERY_ATTEMPTS > 0 and method == "POST" and "/chat/completions" in path_only:
+                try:
+                    parsed_body = json.loads(body.decode("utf-8"))
+                    if isinstance(parsed_body, dict) and declared_tool_names(parsed_body):
+                        request_json = parsed_body
+                except ValueError:
+                    pass
+
+            def open_upstream(url, data=None):
+                payload = body if data is None else data
+                req_headers = dict(headers)
+                if data is not None:
+                    req_headers["Content-Length"] = str(len(payload))
+                req = urllib.request.Request(url, data=payload if payload else None, headers=req_headers, method=method)
                 return urllib.request.urlopen(req, timeout=300)
+
+            def reopen(retry_json):
+                return open_upstream(target_url, json.dumps(retry_json).encode("utf-8"))
 
             try:
                 with open_upstream(target_url) as upstream_resp:
@@ -220,6 +370,9 @@ def make_handler(service_cfg):
                                 self.send_header(k, v)
                         self.send_header("Cache-Control", "no-cache")
                         self.end_headers()
+                        if request_json is not None:
+                            relay_sse_with_recovery(upstream_resp, self.wfile, request_json, reopen)
+                            return
                         while True:
                             chunk = upstream_resp.read1(4096) if hasattr(upstream_resp, "read1") else upstream_resp.readline()
                             if not chunk:
@@ -229,6 +382,8 @@ def make_handler(service_cfg):
                         return
 
                     resp_body = upstream_resp.read()
+                    if request_json is not None and not is_sse:
+                        resp_body = recover_json_reply(resp_body, request_json, reopen)
 
                     # 3. Apply Response Redaction Rules
                     for r_rule in response_rules:
@@ -250,22 +405,31 @@ def make_handler(service_cfg):
                     self.end_headers()
                     self.wfile.write(resp_body)
 
+            except (BrokenPipeError, ConnectionResetError):
+                # Client disconnected mid-request/stream; nothing left to send.
+                return
             except urllib.error.HTTPError as e:
                 resp_body = e.read()
-                self.send_response(e.code)
-                for k, v in e.headers.items():
-                    if k.lower() not in ("content-length", "transfer-encoding", "connection"):
-                        self.send_header(k, v)
-                self.send_header("Content-Length", str(len(resp_body)))
-                self.end_headers()
-                self.wfile.write(resp_body)
+                try:
+                    self.send_response(e.code)
+                    for k, v in e.headers.items():
+                        if k.lower() not in ("content-length", "transfer-encoding", "connection"):
+                            self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(resp_body)))
+                    self.end_headers()
+                    self.wfile.write(resp_body)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
             except Exception as e:
-                self.send_response(502)
-                self.send_header("Content-Type", "application/json")
-                err_resp = json.dumps({"error": {"message": f"Gateway upstream connection error: {str(e)}", "type": "bad_gateway"}}).encode("utf-8")
-                self.send_header("Content-Length", str(len(err_resp)))
-                self.end_headers()
-                self.wfile.write(err_resp)
+                try:
+                    self.send_response(502)
+                    self.send_header("Content-Type", "application/json")
+                    err_resp = json.dumps({"error": {"message": f"Gateway upstream connection error: {str(e)}", "type": "bad_gateway"}}).encode("utf-8")
+                    self.send_header("Content-Length", str(len(err_resp)))
+                    self.end_headers()
+                    self.wfile.write(err_resp)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
         def do_GET(self):
             self.do_request("GET")

@@ -290,6 +290,14 @@ elif [ -d /home/sandbox/.hermes ]; then
 fi
 
 # Execute target command as non-root user matching host
+if [ ! -e /usr/local/bin/pi ]; then
+    for cand in /opt/hermes/tools/node-*/bin/pi; do
+        if [ -x "$cand" ]; then
+            ln -sf "$cand" /usr/local/bin/pi 2>/dev/null || true
+            break
+        fi
+    done
+fi
 if [ $# -gt 0 ]; then
     exec /usr/sbin/gosu "$HOST_UID:$HOST_GID" "$@"
 else
