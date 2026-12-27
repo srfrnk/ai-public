@@ -600,15 +600,49 @@ def cmd_build(args):
     return subprocess.call(cmd)
 
 
+def get_running_container_model():
+    """Return (family, quant) from the running container's env, or (None, None)."""
+    try:
+        out = subprocess.check_output(
+            ["docker", "inspect", "--format", "{{json .Config.Env}}", CONTAINER_NAME],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        env_list = json.loads(out) if out else []
+        env_map = {}
+        for item in env_list:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                env_map[k] = v
+        return env_map.get("FAMILY"), env_map.get("MODEL")
+    except Exception:
+        return None, None
+
+
 def cmd_start(args):
     if is_container_running():
-        print(f"Container '{CONTAINER_NAME}' is already running.")
-        ready, _ = is_service_ready(timeout_s=2)
-        if ready:
-            print("Strata service is healthy and ready.")
+        cur_family, cur_quant = get_running_container_model()
+        same_model = (
+            cur_family == ENGINE_FAMILY
+            and (cur_quant or "").lower() == ENGINE_QUANT.lower()
+        )
+        if not same_model and (cur_family or cur_quant):
+            print(
+                f"Container '{CONTAINER_NAME}' is running a different model "
+                f"({cur_family}/{cur_quant}); stopping it to start "
+                f"{ACTIVE_MODEL_PROFILE} ({ENGINE_FAMILY}/{ENGINE_QUANT})..."
+            )
+            cmd_stop(args)
         else:
-            print("Waiting for Strata engine initialization...")
-        return 0
+            print(
+                f"Container '{CONTAINER_NAME}' is already running ({ACTIVE_MODEL_PROFILE})."
+            )
+            ready, _ = is_service_ready(timeout_s=2)
+            if ready:
+                print("Strata service is healthy and ready.")
+            else:
+                print("Waiting for Strata engine initialization...")
+            return 0
 
     # 1. Build image if needed
     if not build_image_if_needed():
@@ -936,9 +970,9 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  strata start              Start Strata container (with auto-build & VRAM patch check)
-  strata stop               Stop Strata container
-  strata restart            Restart Strata container
+  strata up [model]         Start Strata container (switches model if needed)
+  strata down               Stop Strata container
+  strata restart [model]    Restart Strata container (optional model profile name)
   strata status             Check health and loaded models
   strata build              Build or rebuild Strata Docker image
   strata open               Open Admin Web UI in browser
@@ -956,9 +990,31 @@ Examples:
     )
     subparsers = parser.add_subparsers(dest="command")
 
-    subparsers.add_parser("start", help="Start Strata service container in background")
-    subparsers.add_parser("stop", help="Stop Strata service container")
-    subparsers.add_parser("restart", help="Restart Strata service container")
+    start_parser = subparsers.add_parser(
+        "up", aliases=["start"], help="Start Strata service container in background"
+    )
+    start_parser.add_argument(
+        "model_pos",
+        nargs="?",
+        metavar="model",
+        help="Optional model profile name from config/strata.yaml",
+    )
+    start_parser.add_argument(
+        "-m", "--model", dest="sub_model", help="Model profile name from config/strata.yaml"
+    )
+    subparsers.add_parser("down", aliases=["stop"], help="Stop Strata service container")
+    restart_parser = subparsers.add_parser(
+        "restart", help="Restart Strata service container"
+    )
+    restart_parser.add_argument(
+        "model_pos",
+        nargs="?",
+        metavar="model",
+        help="Optional model profile name from config/strata.yaml",
+    )
+    restart_parser.add_argument(
+        "-m", "--model", dest="sub_model", help="Model profile name from config/strata.yaml"
+    )
     subparsers.add_parser("status", help="Check status of container and service API")
     subparsers.add_parser("build", help="Build or rebuild Strata Docker image")
     subparsers.add_parser("open", help="Open Strata Admin Web UI in browser")
@@ -1001,16 +1057,21 @@ Examples:
 
     args = parser.parse_args()
 
-    if getattr(args, "model", None):
-        configure_runtime(args.model)
+    selected_model = (
+        getattr(args, "model_pos", None)
+        or getattr(args, "sub_model", None)
+        or getattr(args, "model", None)
+    )
+    if selected_model:
+        configure_runtime(selected_model)
 
     if getattr(args, "version", False):
         print(get_engine_version())
         sys.exit(0)
 
-    if args.command == "start":
+    if args.command in ("up", "start"):
         sys.exit(cmd_start(args))
-    elif args.command == "stop":
+    elif args.command in ("down", "stop"):
         sys.exit(cmd_stop(args))
     elif args.command == "restart":
         sys.exit(cmd_restart(args))

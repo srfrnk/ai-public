@@ -4,7 +4,7 @@ _strata_completion() {
     local cur prev words cword
     _init_completion || return
 
-    local commands="start stop restart status build open monitor api-monitor completion"
+    local commands="up down restart status build open monitor api-monitor models patch-sampling completion"
 
     if [[ ${cword} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "${commands}" -- "${cur}") )
@@ -12,6 +12,13 @@ _strata_completion() {
     fi
 
     case "${words[1]}" in
+        up|start|restart)
+            if [[ ${cword} -eq 2 ]]; then
+                local models
+                models=$(strata models 2>/dev/null | awk '{print ($1 == "*" ? $2 : $1)}')
+                COMPREPLY=( $(compgen -W "${models}" -- "${cur}") )
+            fi
+            ;;
         completion)
             if [[ ${cword} -eq 2 ]]; then
                 COMPREPLY=( $(compgen -W "bash zsh install" -- "${cur}") )
@@ -27,4 +34,5 @@ _strata_completion() {
     esac
 }
 
-complete -F _strata_completion strata
+alias str='strata'
+complete -F _strata_completion strata str
