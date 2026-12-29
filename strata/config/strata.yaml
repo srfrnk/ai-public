@@ -50,8 +50,8 @@ models:
     # Engine context window (agent-side window must match). 256K int8 KV adds ~3.5 GB
     # on top of the 23.4 GiB expert arena, which is why ram_keep_gib stays at 10.
     context: 262144
-    # Engine parallel slots; 3 x 256K int8 KV slots total ~10 GB and fit in 64 GB host RAM.
-    parallel: 3
+    # Engine parallel slots; 4 x 256K int8 KV slots keep KV hot for 4 concurrent agents.
+    parallel: 4
     ram_keep_gib: 10
     vram_reserve_mib: 2048
     kv_vram_mib_per_1k_ctx: null
@@ -76,7 +76,7 @@ models:
     kv: int8
     vision: "yes"
     context: 262144
-    parallel: 1
+    parallel: 4
     ram_keep_gib: 10
     vram_reserve_mib: 2048
     kv_vram_mib_per_1k_ctx: null
@@ -100,7 +100,7 @@ models:
     kv: int8
     vision: "yes"
     context: 262144
-    parallel: 1
+    parallel: 4
     ram_keep_gib: 10
     vram_reserve_mib: 2048
     kv_vram_mib_per_1k_ctx: 10.0
@@ -123,7 +123,7 @@ models:
     kv: int8
     vision: "yes"
     context: 262144
-    parallel: 1
+    parallel: 4
     ram_keep_gib: 10
     vram_reserve_mib: 2048
     kv_vram_mib_per_1k_ctx: null

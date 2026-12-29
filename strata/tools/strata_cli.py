@@ -134,7 +134,7 @@ def configure_runtime(model_name=None):
     ELASTIC_KV_HEADROOM_MIB = (
         0
         if KV_VRAM_MIB_PER_1K_CTX is None
-        else int(round(KV_VRAM_MIB_PER_1K_CTX * (CONTEXT_SIZE / 1024) * PARALLEL_SLOTS))
+        else int(round(KV_VRAM_MIB_PER_1K_CTX * (CONTEXT_SIZE / 1024)))
     )
     EFFECTIVE_VRAM_RESERVE_MIB = VRAM_RESERVE_MIB + ELASTIC_KV_HEADROOM_MIB
 
@@ -704,7 +704,7 @@ def reconcile_elastic_kv_from_logs():
 
     kv_max_gib = float(m.group(1))
     observed_per_1k = round(
-        (kv_max_gib * 1024.0) / (CONTEXT_SIZE / 1024.0) / max(1, PARALLEL_SLOTS), 2
+        (kv_max_gib * 1024.0) / (CONTEXT_SIZE / 1024.0), 2
     )
     if KV_VRAM_MIB_PER_1K_CTX is not None and abs(observed_per_1k - KV_VRAM_MIB_PER_1K_CTX) <= 0.25:
         return False
