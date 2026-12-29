@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,12 +20,14 @@ STRATA_DIR = Path("/mnt/data/code/Strata")
 # this file). Override any key per run via the environment (STRATA_*). Do not
 # re-declare literal defaults in code — KeyError is loud on a missing key,
 # which is how a drifted config file should surface.
+_YAML_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "strata.yaml"
+
+
 def _load_yaml_config():
-    cfg_path = Path(__file__).resolve().parent.parent / "config" / "strata.yaml"
-    with cfg_path.open("r", encoding="utf-8") as f:
+    with _YAML_CONFIG_PATH.open("r", encoding="utf-8") as f:
         data = yaml.safe_load(f)
     if not isinstance(data, dict):
-        raise ValueError(f"Expected mapping in {cfg_path}")
+        raise ValueError(f"Expected mapping in {_YAML_CONFIG_PATH}")
     return data
 
 
@@ -34,12 +37,40 @@ RUN_DEFAULTS_IN_VOLUME = "/data/config/strata/run-defaults.json"
 CONFIG_LAUNCH_IN_VOLUME = "/data/state/strata/launch/docker.json"
 
 
+def _save_active_model(profile_name):
+    text = _YAML_CONFIG_PATH.read_text(encoding="utf-8")
+    new_text, count = re.subn(
+        r"(?m)^active_model:.*$",
+        f"active_model: {profile_name}",
+        text,
+        count=1,
+    )
+    if count == 0:
+        new_text = f"active_model: {profile_name}\n" + text
+    if new_text != text:
+        _YAML_CONFIG_PATH.write_text(new_text, encoding="utf-8")
+    _YAML_CONFIG["active_model"] = profile_name
+
+
+def _save_model_kv_vram_per_1k(profile_name, value):
+    """Update kv_vram_mib_per_1k_ctx for profile_name in strata.yaml, preserving comments."""
+    text = _YAML_CONFIG_PATH.read_text(encoding="utf-8")
+    pattern = re.compile(
+        rf"(?ms)(^  {re.escape(profile_name)}:\n(?:(?!^  \S).)*?^    kv_vram_mib_per_1k_ctx:\s*)([^\n#]+)"
+    )
+    new_text, count = pattern.subn(rf"\g<1>{value}", text, count=1)
+    if count == 1 and new_text != text:
+        _YAML_CONFIG_PATH.write_text(new_text, encoding="utf-8")
+    _YAML_CONFIG["models"][profile_name]["kv_vram_mib_per_1k_ctx"] = value
+
+
 def configure_runtime(model_name=None):
     """Populate module-level runtime constants from strata.yaml + env overrides."""
     global ACTIVE_MODEL_PROFILE, ACTIVE_MODEL_ID
     global CONTAINER_NAME, IMAGE_NAME, STOP_GRACE_S, CUDA_ARCH_FALLBACK, RUN_CONFIG_BASENAME
     global DEFAULT_HOST, DEFAULT_PORT, DEFAULT_BASE_URL
     global VRAM_RESERVE_MIB, RAM_KEEP_GIB, PARALLEL_SLOTS, CONTEXT_SIZE
+    global KV_VRAM_MIB_PER_1K_CTX, ELASTIC_KV_HEADROOM_MIB, EFFECTIVE_VRAM_RESERVE_MIB
     global SECURITY_OPT, CAP_DROP, PIDS_LIMIT, MEMLIMIT, DATA_VOLUME
     global ENGINE_FAMILY, ENGINE_QUANT, ENGINE_KV, ENGINE_VISION
     global EXTRA_ENV
@@ -90,10 +121,27 @@ def configure_runtime(model_name=None):
     ENGINE_VISION = os.environ.get("STRATA_VISION", str(model_cfg["vision"]))
     EXTRA_ENV = model_cfg.get("extra_env") or {}
 
-    if ENGINE_FAMILY == "nemochonk":
-        SAFE_RAM_STRATA_SET = f"ram-keep-gib={RAM_KEEP_GIB} vram-reserve-mib={VRAM_RESERVE_MIB}"
+    # Elastic KV (--kv-grow / --elastic) grows on top of the engine's startup VRAM budget;
+    # add its headroom for all models so vram_reserve_mib is the true unused VRAM floor
+    # after experts + full KV. `null` in strata.yaml means uncalibrated (auto-populated
+    # from the engine log on first start).
+    raw_kv = os.environ.get("STRATA_KV_VRAM_MIB_PER_1K_CTX")
+    if raw_kv is not None:
+        KV_VRAM_MIB_PER_1K_CTX = float(raw_kv)
     else:
-        SAFE_RAM_STRATA_SET = f"resident-experts=on ram-keep-gib={RAM_KEEP_GIB} kv-grow=on vram-reserve-mib={VRAM_RESERVE_MIB}"
+        cfg_kv = model_cfg["kv_vram_mib_per_1k_ctx"]
+        KV_VRAM_MIB_PER_1K_CTX = None if cfg_kv is None else float(cfg_kv)
+    ELASTIC_KV_HEADROOM_MIB = (
+        0
+        if KV_VRAM_MIB_PER_1K_CTX is None
+        else int(round(KV_VRAM_MIB_PER_1K_CTX * (CONTEXT_SIZE / 1024) * PARALLEL_SLOTS))
+    )
+    EFFECTIVE_VRAM_RESERVE_MIB = VRAM_RESERVE_MIB + ELASTIC_KV_HEADROOM_MIB
+
+    if ENGINE_FAMILY == "nemochonk":
+        SAFE_RAM_STRATA_SET = f"ram-keep-gib={RAM_KEEP_GIB} vram-reserve-mib={EFFECTIVE_VRAM_RESERVE_MIB}"
+    else:
+        SAFE_RAM_STRATA_SET = f"resident-experts=on ram-keep-gib={RAM_KEEP_GIB} kv-grow=on vram-reserve-mib={EFFECTIVE_VRAM_RESERVE_MIB}"
     CONFIG_IN_VOLUME = f"/data/config/{RUN_CONFIG_BASENAME}"
     CONFIG_INSTALL_IN_VOLUME = f"/data/install/{RUN_CONFIG_BASENAME}"
     CONFIG_CANDIDATES_IN_VOLUME = [
@@ -271,7 +319,7 @@ needs=0
 for f in {CONFIG_IN_VOLUME} {CONFIG_INSTALL_IN_VOLUME} {CONFIG_LAUNCH_IN_VOLUME}; do
     if [ -f "$f" ]; then
         found=1
-        grep -q '\"{VRAM_RESERVE_MIB}\"' "$f" || needs=1
+        grep -q '\"{EFFECTIVE_VRAM_RESERVE_MIB}\"' "$f" || needs=1
         grep -q -- '--resident-experts' "$f" || needs=1
     fi
 done
@@ -296,7 +344,7 @@ else echo "ALREADY_PATCHED"; fi
 
         if res == "NEEDS_PATCH":
             print(
-                f"[Strata Setup] Applying VRAM reservation ({VRAM_RESERVE_MIB} MiB) & RAM safety limits "
+                f"[Strata Setup] Applying VRAM reservation ({EFFECTIVE_VRAM_RESERVE_MIB} MiB) & RAM safety limits "
                 f"(--resident-experts --ram-keep-gib {RAM_KEEP_GIB} --kv-grow) to {DATA_VOLUME} volume..."
             )
             py_patch = (
@@ -309,9 +357,9 @@ else echo "ALREADY_PATCHED"; fi
                 "        a = list(cfg.get(key) or [])\n"
                 f"        if '--vram-reserve-mib' in a:\n"
                 "            idx = len(a) - 1 - a[::-1].index('--vram-reserve-mib')\n"
-                f"            if idx + 1 < len(a): a[idx + 1] = '{VRAM_RESERVE_MIB}'\n"
+                f"            if idx + 1 < len(a): a[idx + 1] = '{EFFECTIVE_VRAM_RESERVE_MIB}'\n"
                 "        else:\n"
-                f"            a += ['--vram-reserve-mib', '{VRAM_RESERVE_MIB}']\n"
+                f"            a += ['--vram-reserve-mib', '{EFFECTIVE_VRAM_RESERVE_MIB}']\n"
                 "        if '--resident-experts' not in a:\n"
                 "            a.append('--resident-experts')\n"
                 "        if '--ram-keep-gib' in a:\n"
@@ -619,7 +667,59 @@ def get_running_container_model():
         return None, None
 
 
-def cmd_start(args):
+def reconcile_elastic_kv_from_logs():
+    """Compare observed elastic kv_max in the current run's engine log against strata.yaml.
+
+    If it drifted by > 0.25 MiB/1K tokens, updates strata.yaml, reloads runtime config,
+    and returns True so the caller can restart once with the corrected VRAM reserve.
+    """
+    if os.environ.get("STRATA_KV_VRAM_MIB_PER_1K_CTX") is not None:
+        return False
+    try:
+        log_tail = subprocess.check_output(
+            [
+                "docker", "exec", CONTAINER_NAME, "sh", "-c",
+                "tail -n 200 /data/state/strata/launch/docker.engine.log 2>/dev/null || true",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return False
+
+    # Only inspect the latest engine startup block, never older runs in the same log.
+    marker = "engine started:"
+    idx = log_tail.rfind(marker)
+    current_run = log_tail[idx:] if idx != -1 else log_tail
+    m = re.search(r"kv_max\s+(\d+(?:\.\d+)?)\s+elastic", current_run)
+    if not m:
+        if KV_VRAM_MIB_PER_1K_CTX is None:
+            print(
+                f"[Strata Calibration] No elastic VRAM KV detected for {ACTIVE_MODEL_PROFILE}; "
+                f"recording kv_vram_mib_per_1k_ctx: 0.0 in {_YAML_CONFIG_PATH.name}."
+            )
+            _save_model_kv_vram_per_1k(ACTIVE_MODEL_PROFILE, 0.0)
+            configure_runtime(ACTIVE_MODEL_PROFILE)
+        return False
+
+    kv_max_gib = float(m.group(1))
+    observed_per_1k = round(
+        (kv_max_gib * 1024.0) / (CONTEXT_SIZE / 1024.0) / max(1, PARALLEL_SLOTS), 2
+    )
+    if KV_VRAM_MIB_PER_1K_CTX is not None and abs(observed_per_1k - KV_VRAM_MIB_PER_1K_CTX) <= 0.25:
+        return False
+
+    print(
+        f"[Strata Calibration] Observed elastic kv_max={kv_max_gib:.2f} GiB "
+        f"({observed_per_1k} MiB/1K ctx) vs configured {KV_VRAM_MIB_PER_1K_CTX} MiB/1K ctx "
+        f"for {ACTIVE_MODEL_PROFILE}; updating {_YAML_CONFIG_PATH.name} and restarting..."
+    )
+    _save_model_kv_vram_per_1k(ACTIVE_MODEL_PROFILE, observed_per_1k)
+    configure_runtime(ACTIVE_MODEL_PROFILE)
+    return True
+
+
+def cmd_start(args, _recalibrated=False):
     if is_container_running():
         cur_family, cur_quant = get_running_container_model()
         same_model = (
@@ -756,6 +856,9 @@ def cmd_start(args):
             # Re-check patch in case it was a fresh setup.py initialization
             patch_vram_if_needed()
             patch_sampling_if_needed()
+            if not _recalibrated and reconcile_elastic_kv_from_logs():
+                cmd_stop(args)
+                return cmd_start(args, _recalibrated=True)
             open_in_browser(f"{get_root_url()}/#monitor")
             return 0
 
@@ -956,7 +1059,7 @@ def get_engine_version():
 
 def cmd_models(_args):
     """List configured model profiles from config/strata.yaml."""
-    active = _YAML_CONFIG["active_model"]
+    active = ACTIVE_MODEL_PROFILE
     models = _YAML_CONFIG["models"]
     for name, m in models.items():
         marker = "*" if name == active else " "
@@ -1064,6 +1167,8 @@ Examples:
     )
     if selected_model:
         configure_runtime(selected_model)
+        if args.command in ("up", "start", "restart"):
+            _save_active_model(ACTIVE_MODEL_PROFILE)
 
     if getattr(args, "version", False):
         print(get_engine_version())
