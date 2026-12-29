@@ -1,6 +1,7 @@
 import { spawn, SpawnOptions, execSync } from 'child_process';
 import * as os from 'os';
 import * as fs from 'fs';
+import * as net from 'net';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { LoadedSandboxConfig } from '../config/loader';
@@ -57,6 +58,26 @@ export class ContainerRunner {
     return this.config.network.bridge_ip!;
   }
 
+  private allocateEgressProxyPort(host: string, startPort = 18079): Promise<number> {
+    const check = (port: number): Promise<boolean> =>
+      new Promise((resolve) => {
+        const server = net.createServer();
+        server.unref();
+        server.once('error', () => resolve(false));
+        server.once('listening', () => server.close(() => resolve(true)));
+        server.listen(port, host);
+      });
+
+    return (async () => {
+      for (let port = startPort; port > startPort - 1000 && port >= 1024; port--) {
+        if (await check(port)) {
+          return port;
+        }
+      }
+      throw new Error(`No free egress proxy port available on ${host} starting at ${startPort}`);
+    })();
+  }
+
   public async run(agent: string, agentArgs: string[], currentHostWorkdir: string): Promise<number> {
     const netPlan = this.netCompiler.compile();
     const useInternalNet = netPlan.mode !== 'none';
@@ -66,7 +87,7 @@ export class ContainerRunner {
     let clipboardBridge: ActiveClipboardBridge | undefined;
     let egressProxyProc: ReturnType<typeof spawn> | undefined;
     let egressProxyCfgPath: string | undefined;
-    const EGRESS_PROXY_PORT = 18079;
+    let egressProxyPort: number | undefined;
 
     try {
       broker = await startBroker(this.config.secrets, gatewayIp);
@@ -92,10 +113,11 @@ export class ContainerRunner {
     if (useInternalNet && this.dockerDir) {
       const proxyScript = path.join(this.dockerDir, 'gateway', 'egress_proxy.py');
       if (fs.existsSync(proxyScript)) {
+        egressProxyPort = await this.allocateEgressProxyPort(gatewayIp);
         egressProxyCfgPath = path.join(os.tmpdir(), `bantha-egress-${process.pid}-${Date.now()}.json`);
         fs.writeFileSync(egressProxyCfgPath, JSON.stringify({
           bind_ip: gatewayIp,
-          port: EGRESS_PROXY_PORT,
+          port: egressProxyPort,
           net_plan: netPlan
         }));
         egressProxyProc = spawn('python3', [proxyScript, egressProxyCfgPath], { stdio: 'ignore' });
@@ -103,7 +125,7 @@ export class ContainerRunner {
     }
 
     try {
-      return await this.runContainer(agent, agentArgs, currentHostWorkdir, gatewayIp, broker, serviceGateway, useInternalNet ? EGRESS_PROXY_PORT : undefined, clipboardBridge);
+      return await this.runContainer(agent, agentArgs, currentHostWorkdir, gatewayIp, broker, serviceGateway, egressProxyPort, clipboardBridge);
     } finally {
       await broker?.stop();
       await serviceGateway?.stop();
