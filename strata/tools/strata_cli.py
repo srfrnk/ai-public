@@ -320,6 +320,7 @@ for f in {CONFIG_IN_VOLUME} {CONFIG_INSTALL_IN_VOLUME} {CONFIG_LAUNCH_IN_VOLUME}
     if [ -f "$f" ]; then
         found=1
         grep -q '\"{EFFECTIVE_VRAM_RESERVE_MIB}\"' "$f" || needs=1
+        grep -q '\"{RAM_KEEP_GIB}\"' "$f" || needs=1
         grep -q -- '--resident-experts' "$f" || needs=1
     fi
 done

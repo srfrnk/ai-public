@@ -1,0 +1,2 @@
+- Look into https://dkaraush.github.io/tinyasr/
+- Add tuscan for https://opencode.ai/

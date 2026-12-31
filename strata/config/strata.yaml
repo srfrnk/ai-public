@@ -79,7 +79,7 @@ models:
     parallel: 4
     ram_keep_gib: 10
     vram_reserve_mib: 2048
-    kv_vram_mib_per_1k_ctx: null
+    kv_vram_mib_per_1k_ctx: 0.0
     extra_env:
       STRATA_QWEN4_SHOW: "1"
     sampling:
@@ -101,7 +101,7 @@ models:
     vision: "yes"
     context: 262144
     parallel: 4
-    ram_keep_gib: 10
+    ram_keep_gib: 24
     vram_reserve_mib: 2048
     kv_vram_mib_per_1k_ctx: 10.0
     # NemoChonk-Nano-95B-A7B sampling contract: temp=1.0, top_p=1.0, no penalties
