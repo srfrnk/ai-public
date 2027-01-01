@@ -624,6 +624,31 @@ def open_in_browser(target_url):
     return 0
 
 
+SHAPE_ENGINE_VOLUMES = {
+    # Persist downloaded shape engines in named volumes so `--rm` does not wipe them
+    # and subsequent starts work offline without re-fetching from github.com.
+    "nemochonk": ("strata-nemochonk-engine", "/opt/strata/components/shapes/nemochonk"),
+    "qwen4-35b-a3b": ("strata-q4-lite-engine", "/opt/strata/components/shapes/q4_lite"),
+    "glimmer": ("strata-glimmer-engine", "/opt/strata/components/shapes/glimmer"),
+}
+
+
+def sync_shape_engine_volumes():
+    """Refresh persistent shape-engine volumes from the freshly built image so new builds are never shadowed."""
+    for family, (vol_name, container_path) in SHAPE_ENGINE_VOLUMES.items():
+        script = (
+            f"if [ -d {container_path} ] && [ -n \"$(ls -A {container_path} 2>/dev/null)\" ]; then "
+            f"rm -rf /vol/* /vol/.[!.]* /vol/..?* 2>/dev/null || true; "
+            f"cp -a {container_path}/. /vol/; "
+            f"echo \"[Strata Build] Synced {family} engine into volume '{vol_name}'\"; "
+            f"fi"
+        )
+        subprocess.run(
+            ["docker", "run", "--rm", "-v", f"{vol_name}:/vol", "--entrypoint", "/bin/sh", IMAGE_NAME, "-c", script],
+            check=False,
+        )
+
+
 def cmd_build(args):
     arch = get_gpu_cuda_arch()
     commit = get_strata_commit()
@@ -646,7 +671,10 @@ def cmd_build(args):
     for k, v in (_YAML_CONFIG["docker"].get("build_args") or {}).items():
         cmd.extend(["--build-arg", f"{k}={v}"])
     cmd.append(str(STRATA_DIR))
-    return subprocess.call(cmd)
+    rc = subprocess.call(cmd)
+    if rc == 0:
+        sync_shape_engine_volumes()
+    return rc
 
 
 def get_running_container_model():
@@ -818,15 +846,8 @@ def cmd_start(args, _recalibrated=False):
         cmd.extend(["-e", "API_KEY=none"])
     if SAFE_RAM_STRATA_SET:
         cmd.extend(["-e", f"STRATA_SET={SAFE_RAM_STRATA_SET}"])
-    shape_engine_volumes = {
-        # Persist downloaded shape engines in named volumes so `--rm` does not wipe them
-        # and subsequent starts work offline without re-fetching from github.com.
-        "nemochonk": ("strata-nemochonk-engine", "/opt/strata/components/shapes/nemochonk"),
-        "qwen4-35b-a3b": ("strata-q4-lite-engine", "/opt/strata/components/shapes/q4_lite"),
-        "glimmer": ("strata-glimmer-engine", "/opt/strata/components/shapes/glimmer"),
-    }
-    if ENGINE_FAMILY in shape_engine_volumes:
-        vol_name, container_path = shape_engine_volumes[ENGINE_FAMILY]
+    if ENGINE_FAMILY in SHAPE_ENGINE_VOLUMES:
+        vol_name, container_path = SHAPE_ENGINE_VOLUMES[ENGINE_FAMILY]
         cmd.extend(["-v", f"{vol_name}:{container_path}"])
     for k, v in EXTRA_ENV.items():
         cmd.extend(["-e", f"{k}={v}"])

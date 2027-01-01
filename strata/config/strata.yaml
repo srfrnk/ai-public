@@ -100,10 +100,10 @@ models:
     kv: int8
     vision: "yes"
     context: 262144
-    parallel: 4
+    parallel: 3
     ram_keep_gib: 24
     vram_reserve_mib: 2048
-    kv_vram_mib_per_1k_ctx: 10.0
+    kv_vram_mib_per_1k_ctx: 18.76
     # NemoChonk-Nano-95B-A7B sampling contract: temp=1.0, top_p=1.0, no penalties
     # (nemochonk_kind.py refuses presence_penalty/repetition_penalty).
     sampling:
