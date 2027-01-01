@@ -415,7 +415,8 @@ sys.exit(child.wait())
 
 
 def install_lsp_proxy(home: Path) -> str:
-    path = Path("/tmp/lsp-proxy")
+    path = home / ".lsp-proxy"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(LSP_PROXY_SRC)
     path.chmod(0o755)
     return str(path)
@@ -754,8 +755,9 @@ if __name__ == "__main__":
 '''
 
 
-def install_crush_hook() -> str:
-    path = Path("/tmp/crush-deterministic-hook.py")
+def install_crush_hook(home: Path) -> str:
+    path = home / ".crush-deterministic-hook.py"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(CRUSH_HOOK_SRC)
     path.chmod(0o755)
     return str(path)
@@ -909,7 +911,7 @@ def crush_lsp_config(proxy: str, home: Path) -> dict:
     # Override/stub vespa_ls so crush does not attempt to launch vespa-language-server.jar
     lsp["vespa_ls"] = {"command": "true", "filetypes": ["sd", "profile", "yql"]}
 
-    hook_path = install_crush_hook()
+    hook_path = install_crush_hook(home)
     todos_guard_path = install_crush_todos_guard(home)
     hooks = {
         "PreToolUse": [
@@ -958,6 +960,26 @@ def crush_hub_wiring(home: Path, hub_servers: dict):
     if not lines:
         return ""
     return "\n" + "\n".join(lines) + "\n"
+
+
+def render_wow_models(template_path: Path, wow_dir: Path, provider: str, base_url: str, api_key: str, model: str, context_window: str, max_tokens: str, supports_images: bool) -> None:
+    wow_dir.mkdir(parents=True, exist_ok=True)
+    rendered = template_path.read_text()
+    replacements = {
+        "STRATA_BASE_URL": base_url,
+        "STRATA_API_KEY": api_key,
+        "STRATA_MODEL": model,
+        "STRATA_CONTEXT_WINDOW": context_window,
+        "STRATA_MAX_TOKENS": max_tokens,
+    }
+    for key, value in replacements.items():
+        rendered = rendered.replace("${" + key + "}", value)
+    if not supports_images:
+        rendered = rendered.replace('"input": ["text", "image"]', '"input": ["text"]')
+    parsed = json.loads(rendered)
+    if "providers" not in parsed:
+        parsed = {"providers": {provider: parsed}}
+    (wow_dir / "models.json").write_text(json.dumps(parsed, indent=2) + "\n")
 
 
 def main():
@@ -1073,6 +1095,20 @@ permissions allow bash edit write multiedit view ls grep glob agent fetch downlo
     }
     with open(pi_dir / "settings.json", "w") as f:
         json.dump(pi_settings, f, indent=2)
+
+    wow_dir = os.environ.get("WOW_DIR")
+    if wow_dir and os.environ.get("TARGET_AGENT") == "wow":
+        render_wow_models(
+            Path(os.environ.get("WOW_PI_MODELS_TEMPLATE", "/opt/sandbox/pi_models.json.template")),
+            Path(wow_dir),
+            provider,
+            base_url,
+            api_key,
+            model,
+            context_window,
+            max_tokens,
+            supports_images,
+        )
 
     # 4. Configure Hermes
     hermes_dir = home / ".hermes"

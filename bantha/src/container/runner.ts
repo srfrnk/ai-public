@@ -5,11 +5,44 @@ import * as net from 'net';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import { LoadedSandboxConfig } from '../config/loader';
-import { MountPlanner, PlannedMount } from './mounts';
+import { MountPlanner, PlannedMount, WOW_CONTAINER_DIR } from './mounts';
 import { startBroker, ActiveBroker } from '../secrets/broker';
 import { startServiceGateway, resolveGatewayServices, ActiveGateway, INFERENCE_GATEWAY_PORT } from '../gateway/service-gateway';
 import { startClipboardBridge, ActiveClipboardBridge } from '../clipboard/x11-bridge';
 import { NetworkRulesCompiler, CompiledNetworkPlan } from '../network/rules-compiler';
+
+export function isWowPrintInvocation(agentArgs: string[]): boolean {
+  return agentArgs.some(arg => arg === '--print' || arg === '-p' || arg.startsWith('--print='));
+}
+
+export function shouldRedirectWowStdin(agentArgs: string[], stdinHasPipe: boolean): boolean {
+  return isWowPrintInvocation(agentArgs) && !stdinHasPipe;
+}
+
+export function wowLaunchCommand(agentArgs: string[], redirectStdin: boolean): string[] {
+  if (!redirectStdin) return ['pi', '--offline', '-na', ...agentArgs];
+  return ['sh', '-c', 'exec pi --offline -na "$@" < /dev/null', '--', ...agentArgs];
+}
+
+export function wowStdinHasPipe(): boolean {
+  try {
+    const stat = fs.fstatSync(0);
+    return stat.isFIFO() || stat.isSocket();
+  } catch {
+    return false;
+  }
+}
+
+export function wowEnvironment(): Record<string, string> {
+  return {
+    PI_OFFLINE: '1',
+    PI_CODING_AGENT_DIR: WOW_CONTAINER_DIR,
+    PI_CODING_AGENT_SESSION_DIR: '/tmp/pi-sessions/wow',
+    WOW_DIR: WOW_CONTAINER_DIR,
+    WOW_STATE_DIR: '/tmp/wow-run',
+    WOW_PI_MODELS_TEMPLATE: '/opt/sandbox/pi_models.json.template'
+  };
+}
 
 export class ContainerRunner {
   private config: LoadedSandboxConfig;
@@ -152,6 +185,8 @@ export class ContainerRunner {
     return new Promise((resolve, reject) => {
       // 1. Generate unique session ID for this container execution
       const sessionId = crypto.randomBytes(4).toString('hex');
+      const isWow = agent === 'wow';
+      const redirectWowStdin = isWow && shouldRedirectWowStdin(agentArgs, wowStdinHasPipe());
 
       // 2. Plan Mounts & Workdir
       const { mounts, containerWorkdir } = this.mountPlanner.planMounts(currentHostWorkdir, agent, sessionId);
@@ -193,9 +228,9 @@ export class ContainerRunner {
       const dockerArgs: string[] = ['run', '--rm', '--init'];
 
       // Interactive terminal if attached
-      if (process.stdin.isTTY && process.stdout.isTTY) {
+      if (process.stdin.isTTY && process.stdout.isTTY && !redirectWowStdin) {
         dockerArgs.push('-it');
-      } else {
+      } else if (!redirectWowStdin) {
         dockerArgs.push('-i');
       }
 
@@ -303,6 +338,7 @@ export class ContainerRunner {
 
       // Pass Allowed Host Environment Variables
       const withheldEnv = [...(broker?.withheldHostEnv || [])];
+      withheldEnv.push(...Object.keys(wowEnvironment()).filter(key => key !== 'PI_OFFLINE'));
       if (clipboardBridge) {
         withheldEnv.push('DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY');
       }
@@ -315,6 +351,12 @@ export class ContainerRunner {
         for (const [k, v] of Object.entries(broker.containerEnv)) {
           dockerArgs.push('-e', `${k}=${v}`);
           if (!allowedEnvNames.includes(k)) allowedEnvNames.push(k);
+        }
+      }
+      if (isWow) {
+        for (const [key, value] of Object.entries(wowEnvironment())) {
+          dockerArgs.push('-e', `${key}=${value}`);
+          if (!allowedEnvNames.includes(key)) allowedEnvNames.push(key);
         }
       }
 
@@ -332,6 +374,15 @@ export class ContainerRunner {
           dockerArgs.push('-v', `${m.volumeName}:${m.destination}:${m.mode}`);
         } else if (m.type === 'tmpfs') {
           dockerArgs.push('--mount', `type=tmpfs,destination=${m.destination},readonly`);
+        }
+      }
+
+      if (isWow) {
+        const wowTemplatePath = this.dockerDir
+          ? path.resolve(this.dockerDir, '../../strata/templates/pi_models.json.template')
+          : path.resolve(__dirname, '../../../strata/templates/pi_models.json.template');
+        if (fs.existsSync(wowTemplatePath)) {
+          dockerArgs.push('-v', `${wowTemplatePath}:/opt/sandbox/pi_models.json.template:ro`);
         }
       }
 
@@ -374,11 +425,15 @@ export class ContainerRunner {
       dockerArgs.push(this.config.container.image || 'bantha:latest');
 
       // Command & arguments to agent inside container
-      dockerArgs.push(agent, ...agentArgs);
+      if (isWow) {
+        dockerArgs.push(...wowLaunchCommand(agentArgs, redirectWowStdin));
+      } else {
+        dockerArgs.push(agent, ...agentArgs);
+      }
 
       // 4. Spawn Docker process
       const child = spawn('docker', dockerArgs, {
-        stdio: 'inherit'
+        stdio: redirectWowStdin ? ['ignore', 'inherit', 'inherit'] : 'inherit'
       });
 
       const forwardSignal = (signal: NodeJS.Signals) => {

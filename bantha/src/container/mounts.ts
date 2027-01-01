@@ -4,6 +4,8 @@ import * as os from 'os';
 import * as crypto from 'crypto';
 import { LoadedSandboxConfig, MountRuleObject } from '../config/loader';
 
+export const WOW_CONTAINER_DIR = '/home/sandbox/.wow';
+
 export interface PlannedMount {
   type: 'bind' | 'tmpfs' | 'volume';
   source?: string;
@@ -58,6 +60,17 @@ export class MountPlanner {
         source: sharedHostDir,
         destination: '/home/sandbox/.shared',
         mode: hubMode
+      });
+    }
+
+    if (agentName === 'wow') {
+      const wowHostDir = path.join(sandboxDataDir, 'wow');
+      fs.mkdirSync(wowHostDir, { recursive: true });
+      planned.push({
+        type: 'bind',
+        source: wowHostDir,
+        destination: WOW_CONTAINER_DIR,
+        mode: 'rw'
       });
     }
 

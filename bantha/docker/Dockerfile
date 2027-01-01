@@ -45,7 +45,11 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
 # Hermes comes from the base image (package root: /opt/hermes); do NOT
 # `pip install hermes-agent` here — that shadow copy is an unsanctioned
 # 'pip' install and re-introduces the deprecation banner.
-RUN npm install -g @earendil-works/pi-coding-agent && \
+RUN apt-get update && apt-get install -y --no-install-recommends ripgrep fd-find \
+    && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g @earendil-works/pi-coding-agent@1.12.0 --ignore-scripts && \
     ln -sf "$(npm prefix -g)/bin/pi" /usr/local/bin/pi
 
 # 4. Copy pre-built standalone binaries for goose and crush
@@ -99,7 +103,7 @@ RUN ARCH=$(dpkg --print-architecture) && \
     chmod +x /usr/local/bin/ast-grep && \
     ln -sf /usr/local/bin/ast-grep /usr/local/bin/sg
 
-RUN curl -fsSL "https://repo.eclipse.org/content/repositories/lemminx-releases/org/eclipse/lemminx/org.eclipse.lemminx/0.29.0/org.eclipse.lemminx-0.29.0-uber.jar" \
+RUN curl -fsSL "https://download.eclipse.org/lemminx/releases/0.29.0/org.eclipse.lemminx-uber.jar" \
       -o /usr/local/lib/lemminx.jar && \
     printf '#!/bin/sh\nexec java -jar /usr/local/lib/lemminx.jar "$@"\n' > /usr/local/bin/lemminx && \
     chmod +x /usr/local/bin/lemminx

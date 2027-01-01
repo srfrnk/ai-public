@@ -115,7 +115,7 @@ async function main() {
   }
 
   // Supported agent commands (tuskens)
-  const knownAgents = ['pi', 'goose', 'crush', 'hermes'];
+  const knownAgents = ['pi', 'goose', 'crush', 'hermes', 'wow'];
   if (!knownAgents.includes(command)) {
     console.error(`Unknown tusken or command: "${command}". Available tuskens: ${knownAgents.join(', ')}`);
     console.error(`Run "bantha help" or "bantha tuskens" for full usage information.`);
@@ -162,11 +162,11 @@ function printHelp() {
 bantha - Heavy Carrier Runner for AI Agents in an Isolated Sandbox
 
 The Bantha is the resilient beast of burden navigating the harsh digital sands,
-carrying nomadic AI agents (Tuskens: pi, goose, crush, hermes) in a securely
+carrying nomadic AI agents (Tuskens: pi, goose, crush, hermes, wow) in a securely
 isolated, hermetic environment.
 
 USAGE:
-  bantha <tusken> [args...]       Launch a tusken (hermes, goose, pi, crush) inside the sandbox
+  bantha <tusken> [args...]       Launch a tusken (hermes, goose, pi, crush, wow) inside the sandbox
   bantha -y|--yes <tusken> [...]  Skip the pre-launch approval prompt (flags precede the tusken)
   bantha inspect                 Display the exact resource exposure summary for the current directory
   bantha tuskens                 List available tuskens and their status
@@ -187,6 +187,7 @@ TUSKENS (AGENTS):
   goose      Goose developer agent (recipes, coding, tool use)
   pi         Pi coding assistant (fast, read/write/edit/bash)
   crush      Crush developer agent
+  wow        Way-of-work manager on pinned Pi
 
 CONFIGURATION:
   Configs reside in ~/.bantha/
@@ -210,6 +211,7 @@ AVAILABLE TUSKENS (AGENTS):
   goose      Open-source developer agent with recipe & extension support
   pi         Lightweight coding agent with tools for read, bash, edit, write
   crush      CLI coding agent
+  wow        Way-of-work manager on pinned Pi
 
 Usage: bantha <tusken> [options/prompts...]
 Example: bantha hermes chat -q "Hello"
@@ -383,7 +385,7 @@ function printStatus(config: any, infInfo?: InferenceProbe) {
   console.log(`Config Directory:    ${config.configDir}`);
   console.log(`Container Image:     ${config.container.image}`);
   console.log(`Active Inference:    ${config.container.inference?.active || 'inline'} (${config.container.inference?.context_window} ctx)`);
-  console.log(`Available Tuskens:   hermes, goose, pi, crush`);
+  console.log(`Available Tuskens:   hermes, goose, pi, crush, wow`);
   console.log(`Memory Limit:        ${config.container.runtime.memory_limit}`);
   console.log(`CPU Limit:           ${config.container.runtime.cpu_limit}`);
   console.log(`Network Mode:        ${config.network.mode} (Default: ${config.network.default_policy})`);

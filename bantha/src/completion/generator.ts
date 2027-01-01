@@ -14,7 +14,7 @@ _bantha_completions() {
         cword=\$COMP_CWORD
     fi
 
-    local commands="-y --yes pi goose crush hermes tuskens build status completion help"
+    local commands="-y --yes pi goose crush hermes wow tuskens build status completion help"
 
     if [ "$cword" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
@@ -54,6 +54,7 @@ _bantha() {
         'goose:Launch Goose developer agent (tusken)'
         'crush:Launch Crush CLI agent (tusken)'
         'hermes:Launch Hermes autonomous agent (tusken)'
+        'wow:Launch Way-of-work manager (tusken)'
         'tuskens:List available tuskens (agents)'
         'build:Build or rebuild bantha container image'
         'status:Display current sandbox config and isolation status'
@@ -99,6 +100,7 @@ complete -c bantha -n "__fish_use_subcommand" -a "pi" -d "Launch Pi coding assis
 complete -c bantha -n "__fish_use_subcommand" -a "goose" -d "Launch Goose developer agent (tusken)"
 complete -c bantha -n "__fish_use_subcommand" -a "crush" -d "Launch Crush CLI agent (tusken)"
 complete -c bantha -n "__fish_use_subcommand" -a "hermes" -d "Launch Hermes autonomous agent (tusken)"
+complete -c bantha -n "__fish_use_subcommand" -a "wow" -d "Launch Way-of-work manager (tusken)"
 complete -c bantha -n "__fish_use_subcommand" -a "tuskens" -d "List available tuskens (agents)"
 complete -c bantha -n "__fish_use_subcommand" -a "build" -d "Build or rebuild container image"
 complete -c bantha -n "__fish_use_subcommand" -a "status" -d "Display current sandbox status"
