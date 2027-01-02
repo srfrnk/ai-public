@@ -106,6 +106,8 @@ def configure_runtime(model_name=None):
 
     VRAM_RESERVE_MIB = int(os.environ.get("STRATA_VRAM_RESERVE_MIB", model_cfg["vram_reserve_mib"]))
     RAM_KEEP_GIB = int(os.environ.get("STRATA_RAM_KEEP_GIB", model_cfg["ram_keep_gib"]))
+    _conv_cache_raw = os.environ.get("STRATA_CONVERSATION_CACHE_MIB", model_cfg.get("conversation_cache_mib"))
+    CONV_CACHE_MIB = int(_conv_cache_raw) if _conv_cache_raw is not None and str(_conv_cache_raw) != "" else None
     PARALLEL_SLOTS = int(os.environ.get("STRATA_PARALLEL", model_cfg["parallel"]))
     CONTEXT_SIZE = int(os.environ.get("STRATA_CONTEXT", model_cfg["context"]))
 
@@ -313,6 +315,11 @@ def build_image_if_needed():
 def patch_vram_if_needed():
     """Ensure the run config inside strata-data has the VRAM reserve and safe RAM flags."""
     try:
+        conv_check = ""
+        if CONV_CACHE_MIB is not None:
+            conv_check = (
+                f"\n        tr '\\n' ' ' < \"$f\" | grep -qE '\"--conversation-cache-mib\",[[:space:]]*\"{CONV_CACHE_MIB}\"' || needs=1"
+            )
         check_script = f"""
 found=0
 needs=0
@@ -321,7 +328,7 @@ for f in {CONFIG_IN_VOLUME} {CONFIG_INSTALL_IN_VOLUME} {CONFIG_LAUNCH_IN_VOLUME}
         found=1
         grep -q '\"{EFFECTIVE_VRAM_RESERVE_MIB}\"' "$f" || needs=1
         grep -q '\"{RAM_KEEP_GIB}\"' "$f" || needs=1
-        grep -q -- '--resident-experts' "$f" || needs=1
+        grep -q -- '--resident-experts' "$f" || needs=1{conv_check}
     fi
 done
 if [ "$found" = "0" ]; then echo "NO_CONFIG_YET"
@@ -370,7 +377,16 @@ else echo "ALREADY_PATCHED"; fi
                 f"            a += ['--ram-keep-gib', '{RAM_KEEP_GIB}']\n"
                 "        if '--kv-grow' not in a:\n"
                 "            a.append('--kv-grow')\n"
-                "        cfg[key] = a\n"
+                + (
+                    "        if '--conversation-cache-mib' in a:\n"
+                    "            idx = a.index('--conversation-cache-mib')\n"
+                    f"            if idx + 1 < len(a): a[idx + 1] = '{CONV_CACHE_MIB}'\n"
+                    "        else:\n"
+                    f"            a += ['--conversation-cache-mib', '{CONV_CACHE_MIB}']\n"
+                    if CONV_CACHE_MIB is not None
+                    else ""
+                )
+                + "        cfg[key] = a\n"
                 "    json.dump(cfg, open(p, 'w'), indent=2)\n"
             )
             subprocess.check_call(
