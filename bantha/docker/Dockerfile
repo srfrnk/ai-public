@@ -45,7 +45,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
 # Hermes comes from the base image (package root: /opt/hermes); do NOT
 # `pip install hermes-agent` here — that shadow copy is an unsanctioned
 # 'pip' install and re-introduces the deprecation banner.
-RUN apt-get update && apt-get install -y --no-install-recommends ripgrep fd-find \
+RUN apt-get update && apt-get install -y --no-install-recommends ripgrep fd-find xclip \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
 

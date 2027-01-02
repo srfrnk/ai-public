@@ -4,12 +4,13 @@
   "apiKey": "${STRATA_API_KEY}",
   "compat": {
     "supportsDeveloperRole": false,
-    "supportsReasoningEffort": false
+    "supportsReasoningEffort": true
   },
   "models": [
     {
       "id": "${STRATA_MODEL}",
       "name": "Strata ${STRATA_MODEL}",
+      "reasoning": true,
       "contextWindow": ${STRATA_CONTEXT_WINDOW},
       "maxTokens": ${STRATA_MAX_TOKENS},
       "input": ["text", "image"],

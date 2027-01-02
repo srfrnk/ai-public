@@ -36,10 +36,11 @@ export function wowStdinHasPipe(): boolean {
 export function wowEnvironment(): Record<string, string> {
   return {
     PI_OFFLINE: '1',
+    PI_CLIPBOARD_OSC52: '1',
     PI_CODING_AGENT_DIR: WOW_CONTAINER_DIR,
-    PI_CODING_AGENT_SESSION_DIR: '/tmp/pi-sessions/wow',
+    PI_CODING_AGENT_SESSION_DIR: `${WOW_CONTAINER_DIR}/sessions`,
     WOW_DIR: WOW_CONTAINER_DIR,
-    WOW_STATE_DIR: '/tmp/wow-run',
+    WOW_STATE_DIR: `${WOW_CONTAINER_DIR}/runs`,
     WOW_PI_MODELS_TEMPLATE: '/opt/sandbox/pi_models.json.template'
   };
 }
@@ -137,7 +138,9 @@ export class ContainerRunner {
 
     if (useInternalNet && this.config.container.runtime.clipboard_images !== false) {
       try {
-        clipboardBridge = await startClipboardBridge(gatewayIp, this.dockerDir);
+        clipboardBridge = await startClipboardBridge(gatewayIp, this.dockerDir, {
+          allowText: this.config.container.runtime.clipboard_text === true
+        });
       } catch (err: any) {
         console.warn(`[WARN] Failed to start clipboard image bridge: ${err?.message || err}`);
       }

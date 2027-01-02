@@ -75,14 +75,54 @@ def read_host_clipboard_png(
     return None
 
 
+def read_host_clipboard_text(
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> Optional[bytes]:
+    """Read UTF-8 text bytes from the host clipboard on demand when explicitly opted in."""
+    commands = []
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+        commands.append(["wl-paste", "--no-newline", "--type", "text"])
+    if os.environ.get("DISPLAY"):
+        if shutil.which("xclip"):
+            commands.append(["xclip", "-selection", "clipboard", "-o"])
+        if shutil.which("xsel"):
+            commands.append(["xsel", "--clipboard", "--output"])
+
+    for cmd in commands:
+        try:
+            res = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout is not None:
+                data = res.stdout
+                if len(data) <= max_bytes and not data.startswith(PNG_MAGIC):
+                    return data
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+
+    return None
+
+
+TEXT_TARGET_NAMES = ("UTF8_STRING", "STRING", "TEXT", "text/plain", "text/plain;charset=utf-8")
+
+
 class X11ClipboardServer:
     def __init__(
         self,
         bind_ip: str,
         port: int,
         image_provider: Callable[[], Optional[bytes]] = read_host_clipboard_png,
+        allow_text: bool = False,
+        text_provider: Callable[[], Optional[bytes]] = read_host_clipboard_text,
     ):
         self.bind_ip = bind_ip
+        self.allow_text = allow_text
+        self.text_provider = text_provider
         self._requested_port = port
         self.port = port
         self.image_provider = image_provider
@@ -344,6 +384,12 @@ class X11ClipboardServer:
                                 props.pop((requestor, prop), None)
                                 props[(requestor, prop)] = (target, 8, png)
                                 out_prop = prop
+                        elif self.allow_text and target_name in TEXT_TARGET_NAMES:
+                            txt = self.text_provider()
+                            if txt is not None and len(txt) <= DEFAULT_MAX_BYTES:
+                                props.pop((requestor, prop), None)
+                                props[(requestor, prop)] = (target, 8, txt)
+                                out_prop = prop
                         elif owner_entry is not None and owner_entry[0] is not conn:
                             # Forward SelectionRequest (event 30) to the in-container owner
                             owner_conn, owner_win = owner_entry
@@ -359,7 +405,16 @@ class X11ClipboardServer:
                                     if self._selection_owners.get(sel_name) == owner_entry:
                                         self._selection_owners.pop(sel_name, None)
                         elif target_name == "TARGETS":
-                            val = struct.pack("<II", atoms["TARGETS"], atoms["image/png"])
+                            target_atoms = [atoms["TARGETS"], atoms["image/png"]]
+                            if self.allow_text:
+                                for tname in ("UTF8_STRING", "STRING", "text/plain", "text/plain;charset=utf-8"):
+                                    if tname not in atoms:
+                                        aid = next_atom
+                                        next_atom += 1
+                                        atoms[tname] = aid
+                                        rev_atoms[aid] = tname
+                                    target_atoms.append(atoms[tname])
+                            val = struct.pack(f"<{len(target_atoms)}I", *target_atoms)
                             props.pop((requestor, prop), None)
                             props[(requestor, prop)] = (atoms["ATOM"], 32, val)
                             out_prop = prop
@@ -441,15 +496,24 @@ def _make_file_image_provider(file_path: str) -> Callable[[], Optional[bytes]]:
 
 def main() -> int:
     if len(sys.argv) < 3:
-        sys.stderr.write("Usage: clipboard_x11.py <bind_ip> <port> [--test-png <path>]\n")
+        sys.stderr.write("Usage: clipboard_x11.py <bind_ip> <port> [--allow-text] [--test-png <path>]\n")
         return 2
 
     bind_ip = sys.argv[1]
     port = int(sys.argv[2])
+    allow_text = False
     provider: Callable[[], Optional[bytes]] = read_host_clipboard_png
-    if len(sys.argv) >= 5 and sys.argv[3] == "--test-png":
-        provider = _make_file_image_provider(sys.argv[4])
-    srv = X11ClipboardServer(bind_ip, port, image_provider=provider)
+    idx = 3
+    while idx < len(sys.argv):
+        if sys.argv[idx] == "--allow-text":
+            allow_text = True
+            idx += 1
+        elif sys.argv[idx] == "--test-png" and idx + 1 < len(sys.argv):
+            provider = _make_file_image_provider(sys.argv[idx + 1])
+            idx += 2
+        else:
+            idx += 1
+    srv = X11ClipboardServer(bind_ip, port, image_provider=provider, allow_text=allow_text)
     srv.start()
 
     stop_event = threading.Event()

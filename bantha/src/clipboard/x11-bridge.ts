@@ -12,6 +12,7 @@ export interface ActiveClipboardBridge {
 
 export interface ClipboardBridgeOptions {
   testPngPath?: string;
+  allowText?: boolean;
 }
 
 export function checkHostClipboardSupport(
@@ -90,6 +91,9 @@ export async function startClipboardBridge(
     }
 
     const args = [scriptPath, gatewayIp, String(port)];
+    if (options?.allowText) {
+      args.push('--allow-text');
+    }
     if (options?.testPngPath) {
       args.push('--test-png', options.testPngPath);
     }

@@ -31,10 +31,11 @@ for (const agent of ['pi', 'crush', 'hermes', 'goose']) {
 
 assert.deepStrictEqual(wowEnvironment(), {
   PI_OFFLINE: '1',
+  PI_CLIPBOARD_OSC52: '1',
   PI_CODING_AGENT_DIR: WOW_CONTAINER_DIR,
-  PI_CODING_AGENT_SESSION_DIR: '/tmp/pi-sessions/wow',
+  PI_CODING_AGENT_SESSION_DIR: `${WOW_CONTAINER_DIR}/sessions`,
   WOW_DIR: WOW_CONTAINER_DIR,
-  WOW_STATE_DIR: '/tmp/wow-run',
+  WOW_STATE_DIR: `${WOW_CONTAINER_DIR}/runs`,
   WOW_PI_MODELS_TEMPLATE: '/opt/sandbox/pi_models.json.template'
 });
 

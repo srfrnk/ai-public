@@ -144,6 +144,32 @@ class TestX11ClipboardResponder(unittest.TestCase):
             out_prop = cli.convert_selection(102, a_clipboard, t_id, a_prop)
             self.assertEqual(out_prop, 0, f"Target {text_target} must return property None (0)")
 
+    def test_allows_text_targets_only_when_explicitly_opted_in(self):
+        srv = X11ClipboardServer(
+            "127.0.0.1",
+            0,
+            image_provider=lambda: None,
+            allow_text=True,
+            text_provider=lambda: b"hello from host clipboard",
+        )
+        srv.start()
+        self.addCleanup(srv.stop)
+
+        cli = X11ClientHelper("127.0.0.1", srv.port)
+        self.addCleanup(cli.close)
+        self.assertEqual(cli.handshake(), 1)
+
+        a_clipboard = cli.intern_atom("CLIPBOARD")
+        a_utf8 = cli.intern_atom("UTF8_STRING")
+        a_prop = cli.intern_atom("CLIP_PROP")
+        out_prop = cli.convert_selection(109, a_clipboard, a_utf8, a_prop)
+        self.assertEqual(out_prop, a_prop)
+        fmt, t_atom, rem, payload = cli.get_property(109, a_prop)
+        self.assertEqual(fmt, 8)
+        self.assertEqual(t_atom, a_utf8)
+        self.assertEqual(rem, 0)
+        self.assertEqual(payload, b"hello from host clipboard")
+
     def test_empty_or_non_image_clipboard_returns_property_none(self):
         for payload in (None, b"", b"secret-password-text"):
             srv = X11ClipboardServer("127.0.0.1", 0, image_provider=lambda p=payload: p)

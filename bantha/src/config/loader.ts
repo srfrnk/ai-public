@@ -69,6 +69,7 @@ export interface ContainerConfig {
     run_as_user: boolean;
     workdir: string;
     clipboard_images?: boolean;
+    clipboard_text?: boolean;
     cap_add: string[];
     security_opts: string[];
   };
